@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReusableSeriesStyleConfig",
+  "description": "Normalized, reusable visual style configuration for unifying a series of scientific figures and applying identical rules to newly added or replaced figures.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "case_id",
+    "palette",
+    "typography",
+    "geometry",
+    "connectors",
+    "icons",
+    "stage_styles"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "series-style-config/v1"
+    },
+    "case_id": {
+      "type": "string"
+    },
+    "source_style_file": {
+      "type": ["string", "null"]
+    },
+    "palette": {
+      "type": "object",
+      "required": ["background", "primary", "secondary", "accent", "text", "stroke", "series_colors"],
+      "properties": {
+        "background": { "type": "string" },
+        "primary": { "type": "string" },
+        "secondary": { "type": "string" },
+        "accent": { "type": "string" },
+        "neutral": { "type": "string" },
+        "text": { "type": "string" },
+        "muted_text": { "type": "string" },
+        "stroke": { "type": "string" },
+        "connector": { "type": "string" },
+        "series_colors": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "role_colors": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "typography": {
+      "type": "object",
+      "required": ["font_family", "title_size", "label_size", "caption_size"],
+      "properties": {
+        "font_family": { "type": "string" },
+        "title_size": { "type": "number" },
+        "label_size": { "type": "number" },
+        "caption_size": { "type": "number" },
+        "title_weight": { "type": "string" },
+        "label_weight": { "type": "string" }
+      }
+    },
+    "geometry": {
+      "type": "object",
+      "required": ["stroke_width", "corner_radius"],
+      "properties": {
+        "stroke_width": { "type": "number" },
+        "corner_radius": { "type": "number" },
+        "node_opacity": { "type": "number" },
+        "preserve_orientation": { "type": "boolean" },
+        "preserve_node_count": { "type": "boolean" }
+      }
+    },
+    "connectors": {
+      "type": "object",
+      "properties": {
+        "stroke": { "type": "string" },
+        "stroke_width": { "type": "number" },
+        "marker_id": { "type": "string" },
+        "arrow_fill": { "type": "string" }
+      }
+    },
+    "icons": {
+      "type": "object",
+      "properties": {
+        "size": { "type": "number" },
+        "stroke_width": { "type": "number" },
+        "stroke": { "type": "string" },
+        "accent_fill": { "type": "string" },
+        "placement": { "type": "string", "enum": ["auto", "left", "top", "right", "top-left"] }
+      }
+    },
+    "stage_styles": {
+      "type": "object",
+      "description": "Deterministic stage/label-keyed style assignments so newly added or replaced figures reuse identical visual encoding for recurring scientific objects.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "fill": { "type": "string" },
+          "stroke": { "type": "string" },
+          "text_color": { "type": "string" },
+          "asset_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "raw_input_style": {
+      "type": "object",
+      "description": "Verbatim copy of the original style.json for lossless round-trip auditability."
+    }
+  }
+}

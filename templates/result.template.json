@@ -1,0 +1,31 @@
+{
+  "case_id": "<CASE_ID>",
+  "status": "completed",
+  "pipeline": "svg-unification",
+  "figures": [],
+  "outputs": {
+    "svg_files": [],
+    "png_files": [],
+    "style_config": "",
+    "asset_mapping": ""
+  },
+  "reusable_configs": {
+    "style_config": "",
+    "asset_mapping": ""
+  },
+  "terminology": {
+    "source_file": null,
+    "replacements_applied": 0,
+    "protected_terms_verified": true
+  },
+  "verification": {
+    "passed": true,
+    "renderer_backend": "",
+    "orientation_preserved": true,
+    "node_counts_preserved": true,
+    "style_unified": true,
+    "assets_verified": true,
+    "warnings": []
+  },
+  "limitations": []
+}

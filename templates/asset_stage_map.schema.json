@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReusableAssetStageMap",
+  "description": "Reusable mapping between scientific stages/objects and vector or raster visual assets, including required counts and placement metadata.",
+  "type": "object",
+  "required": ["schema_version", "case_id", "assets", "stage_mappings", "figure_instances"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "asset-stage-map/v1"
+    },
+    "case_id": {
+      "type": "string"
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["asset_id", "source_path", "symbol_id"],
+        "properties": {
+          "asset_id": { "type": "string" },
+          "source_path": { "type": "string" },
+          "symbol_id": { "type": "string" },
+          "viewBox": { "type": ["string", "null"] },
+          "format": { "type": "string" }
+        }
+      }
+    },
+    "stage_mappings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "asset_id", "count"],
+        "properties": {
+          "stage": { "type": "string" },
+          "match_keys": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "asset_id": { "type": "string" },
+          "count": { "type": "integer", "minimum": 1 },
+          "figures": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "placement": { "type": "string" }
+        }
+      }
+    },
+    "figure_instances": {
+      "type": "object",
+      "description": "Actual placed asset counts per output figure.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "type": "integer" }
+      }
+    }
+  }
+}
