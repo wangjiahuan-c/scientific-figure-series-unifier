@@ -17,6 +17,8 @@ import argparse
 import copy
 import csv
 import json
+import hashlib
+from collections import Counter
 import math
 import re
 import sys
@@ -36,16 +38,9 @@ HEX_RE = re.compile(r"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 NAMED_COLORS = {
     "white": "#FFFFFF",
     "black": "#000000",
-    "red": "#DC2626",
-    "blue": "#2563EB",
-    "green": "#16A34A",
-    "gray": "#6B7280",
-    "grey": "#6B7280",
-    "navy": "#1E3A8A",
-    "teal": "#0D9488",
-    "orange": "#EA580C",
-    "purple": "#7C3AED",
-    "yellow": "#EAB308",
+    "red": "#FF0000", "green": "#008000", "blue": "#0000FF",
+    "gray": "#808080", "grey": "#808080", "navy": "#000080",
+    "teal": "#008080", "orange": "#FFA500", "purple": "#800080", "yellow": "#FFFF00",
 }
 
 DEFAULT_SERIES_PALETTE = [
@@ -105,17 +100,11 @@ def get_effective_prop(elem: ET.Element, prop: str) -> Optional[str]:
 
 
 def set_visual_prop(elem: ET.Element, prop: str, value: str) -> None:
-    """Update both XML presentation attribute and inline style (if already present)."""
+    """Keep presentation attributes and style declarations consistent."""
     elem.set(prop, value)
-    if elem.get("style"):
-        st = parse_inline_style(elem.get("style"))
-        if prop in st:
-            st[prop] = value
-            serialized = serialize_inline_style(st)
-            if serialized:
-                elem.set("style", serialized)
-            else:
-                elem.attrib.pop("style", None)
+    st = parse_inline_style(elem.get("style"))
+    st[prop] = value
+    elem.set("style", serialize_inline_style(st))
 
 
 def norm_key(text: str) -> str:
@@ -129,7 +118,7 @@ def slugify(text: str) -> str:
 
 
 def normalize_hex_color(color: Optional[str]) -> Optional[str]:
-    if not color:
+    if not isinstance(color, str) or not color:
         return None
     c = color.strip()
     if c.lower() in ("none", "transparent", "inherit", "currentcolor"):
@@ -203,7 +192,7 @@ def parse_viewbox(root: ET.Element) -> Tuple[float, float, float, float]:
 
 
 def element_text(elem: ET.Element) -> str:
-    return " ".join(t.strip() for t in elem.itertext() if t and t.strip())
+    return " ".join("".join(elem.itertext()).split())
 
 
 def is_background_rect(elem: ET.Element, vb_w: float, vb_h: float) -> bool:
@@ -254,15 +243,47 @@ def get_shape_bbox(elem: ET.Element) -> Optional[Tuple[float, float, float, floa
     return None
 
 
-def parse_translate(transform: Optional[str]) -> Tuple[float, float]:
-    if not transform:
-        return (0.0, 0.0)
-    m = re.search(r"translate\(\s*([-+]?[\d.]+)(?:[\s,]+([-+]?[\d.]+))?\s*\)", transform)
-    if not m:
-        return (0.0, 0.0)
-    tx = float(m.group(1))
-    ty = float(m.group(2)) if m.group(2) is not None else 0.0
-    return (tx, ty)
+def compose(a, b):
+    x,y,z,w,u,v = a
+    i,j,k,l,p,q = b
+    return (x*i+z*j, y*i+w*j, x*k+z*l, y*k+w*l, x*p+z*q+u, y*p+w*q+v)
+
+
+def world_matrix(elem, parents):
+    total = (1,0,0,1,0,0)
+    while elem is not None:
+        for op, args in reversed(re.findall(r"([A-Za-z]+)\s*\((.*?)\)", elem.get("transform", ""))):
+            vals = [float(x) for x in NUM_RE.findall(args)]
+            a, *rest = vals
+            if op == "matrix":
+                m = vals
+            elif op == "translate":
+                m = (1,0,0,1,a,rest[0] if rest else 0)
+            elif op == "scale":
+                m = (a,0,0,rest[0] if rest else a,0,0)
+            elif op == "rotate":
+                cx, cy = rest or (0,0)
+                co, si = math.cos(math.radians(a)), math.sin(math.radians(a))
+                m = (co,si,-si,co,cx*(1-co)+si*cy,cy*(1-co)-si*cx)
+            elif op in ("skewX","skewY"):
+                k = math.tan(math.radians(a))
+                m = (1,0,k,1,0,0) if op=="skewX" else (1,k,0,1,0,0)
+            else:
+                raise ValueError("Unsupported transform: " + op)
+            total = compose(m, total)
+        elem = parents.get(elem)
+    return total
+
+
+def point(m, x, y):
+    a,b,c,d,e,f = m
+    return a*x+c*y+e, b*x+d*y+f
+
+
+def world_box(m, box):
+    x,y,w,h = box
+    xs,ys = zip(*(point(m,i,j) for i in (x,x+w) for j in (y,y+h)))
+    return min(xs), min(ys), max(xs)-min(xs), max(ys)-min(ys)
 
 
 def first_val(data: Dict[str, Any], paths: Sequence[str], default: Any = None) -> Any:
@@ -295,6 +316,14 @@ def normalize_style_config(
     else:
         cfg = {}
 
+    # Keep the original specification alongside the resolved role bindings.
+    original = raw_style
+    raw_style = dict(original)
+    for section in ("style", "global", "defaults"):
+        if isinstance(original.get(section), dict):
+            raw_style = {**original[section], **raw_style}
+    if isinstance(raw_style.get("palette"), list):
+        raw_style["series_colors"] = raw_style["palette"]
     bg = normalize_hex_color(
         first_val(
             raw_style,
@@ -306,7 +335,7 @@ def normalize_style_config(
     primary = normalize_hex_color(
         first_val(
             raw_style,
-            ["palette.primary", "colors.primary", "primary", "primary_color", "primary_fill", "node_fill", "box_fill", "fill", "main_color"],
+            ["palette.primary", "colors.primary", "primary", "primary_color", "primary_fill", "node.fill", "nodes.fill", "node_fill", "box_fill", "fill", "main_color"],
             cfg.get("palette", {}).get("primary", "#E6F0F8"),
         )
     ) or "#E6F0F8"
@@ -338,7 +367,7 @@ def normalize_style_config(
     text_color = normalize_hex_color(
         first_val(
             raw_style,
-            ["palette.text", "colors.text", "typography.color", "text", "text_color", "font_color", "label_color", "ink"],
+            ["text.color", "font.color", "font_color", "palette.text", "colors.text", "typography.color", "text", "text_color", "font_color", "label_color", "ink"],
             cfg.get("palette", {}).get("text", "#1F2937"),
         )
     ) or "#1F2937"
@@ -354,7 +383,7 @@ def normalize_style_config(
     stroke = normalize_hex_color(
         first_val(
             raw_style,
-            ["palette.stroke", "colors.stroke", "geometry.stroke", "stroke", "stroke_color", "border", "border_color", "outline_color"],
+            ["node.stroke", "nodes.stroke", "node_stroke", "palette.stroke", "colors.stroke", "geometry.stroke", "stroke", "stroke_color", "border", "border_color", "outline_color"],
             cfg.get("palette", {}).get("stroke", accent if accent != primary else "#2B5B84"),
         )
     ) or "#2B5B84"
@@ -362,7 +391,7 @@ def normalize_style_config(
     connector = normalize_hex_color(
         first_val(
             raw_style,
-            ["connectors.stroke", "connectors.color", "arrows.color", "palette.connector", "connector_color", "arrow_color", "edge_color", "line_color"],
+            ["arrow.stroke", "arrow.color", "edge.stroke", "arrows.stroke", "connector.stroke", "connectors.stroke", "connectors.color", "arrows.color", "palette.connector", "connector_color", "arrow_color", "edge_color", "line_color"],
             cfg.get("palette", {}).get("connector", stroke),
         )
     ) or stroke
@@ -390,11 +419,17 @@ def normalize_style_config(
         series_colors = list(cfg.get("palette", {}).get("series_colors", []))
     if not series_colors:
         series_colors = [primary, secondary] + [c for c in DEFAULT_SERIES_PALETTE if c not in (primary, secondary)]
-    elif primary not in series_colors:
-        series_colors.insert(0, primary)
+        solid = first_val(raw_style, ["node.fill", "nodes.fill", "node_fill", "box_fill", "fill"], None)
+        if isinstance(solid, str):
+            series_colors = [normalize_hex_color(solid)]
+        elif any(k in raw_style for k in ("secondary_color", "secondary")):
+            series_colors = [primary, secondary]
+    if isinstance(raw_series_colors, list):
+        primary = series_colors[0]
+        secondary = series_colors[1 % len(series_colors)]
 
     role_colors: Dict[str, str] = dict(cfg.get("palette", {}).get("role_colors", {}))
-    for role_dict_path in ("palette.role_colors", "role_colors", "stage_colors", "category_colors", "node_styles"):
+    for role_dict_path in ("palette.role_colors", "palette.stage_colors", "stage_styles", "stage_fills", "node_colors", "role_colors", "stage_colors", "category_colors", "node_styles"):
         rd = first_val(raw_style, [role_dict_path], None)
         if isinstance(rd, dict):
             for rk, rv in rd.items():
@@ -410,7 +445,7 @@ def normalize_style_config(
     font_family = str(
         first_val(
             raw_style,
-            ["typography.font_family", "typography.family", "font.family", "font_family", "fontFamily", "font"],
+            ["text.font_family", "font_name", "typography.font_family", "typography.family", "font.family", "font_family", "fontFamily", "font"],
             cfg.get("typography", {}).get("font_family", "DejaVu Sans"),
         )
     ).strip()
@@ -433,7 +468,7 @@ def normalize_style_config(
             str(
                 first_val(
                     raw_style,
-                    ["typography.label_size", "typography.font_size", "typography.body_size", "label_size", "font_size", "fontSize", "node_font_size", "body_size"],
+                    ["font.size", "text.font_size", "typography.label_size", "typography.font_size", "typography.body_size", "label_size", "font_size", "fontSize", "node_font_size", "body_size"],
                     cfg.get("typography", {}).get("label_size", 13),
                 )
             )
@@ -474,7 +509,7 @@ def normalize_style_config(
             str(
                 first_val(
                     raw_style,
-                    ["geometry.stroke_width", "stroke_width", "strokeWidth", "border_width", "line_width"],
+                    ["node.stroke_width", "node_stroke_width", "nodes.stroke_width", "geometry.stroke_width", "stroke_width", "strokeWidth", "border_width", "line_width"],
                     cfg.get("geometry", {}).get("stroke_width", 1.8),
                 )
             )
@@ -487,7 +522,7 @@ def normalize_style_config(
             str(
                 first_val(
                     raw_style,
-                    ["connectors.stroke_width", "arrows.stroke_width", "connector_width", "arrow_width", "edge_width"],
+                    ["arrow.stroke_width", "edge.stroke_width", "arrow_stroke_width", "connectors.stroke_width", "arrows.stroke_width", "connector_width", "arrow_width", "edge_width"],
                     cfg.get("connectors", {}).get("stroke_width", stroke_width),
                 )
             )
@@ -500,12 +535,12 @@ def normalize_style_config(
             str(
                 first_val(
                     raw_style,
-                    ["geometry.corner_radius", "geometry.rx", "corner_radius", "border_radius", "rx", "radius"],
+                    ["node.rx", "node.corner_radius", "node_radius", "geometry.corner_radius", "geometry.rx", "corner_radius", "border_radius", "rx", "radius"],
                     cfg.get("geometry", {}).get("corner_radius", 8),
                 )
             )
         )
-        or 8.0
+        or 0.0
     )
 
     icon_size = float(
@@ -563,7 +598,7 @@ def normalize_style_config(
     return {
         "schema_version": "series-style-config/v1",
         "case_id": case_id,
-        "source_style_file": source_style_file or cfg.get("source_style_file"),
+        "source_style_file": Path(source_style_file).name if source_style_file else cfg.get("source_style_file"),
         "palette": {
             "background": bg,
             "primary": primary,
@@ -606,7 +641,7 @@ def normalize_style_config(
             "placement": str(first_val(raw_style, ["icons.placement", "icon_placement"], "auto")),
         },
         "stage_styles": stage_styles,
-        "raw_input_style": raw_style if raw_style else cfg.get("raw_input_style", {}),
+        "raw_input_style": original if original else cfg.get("raw_input_style", {}),
     }
 
 
@@ -624,13 +659,15 @@ def load_terms_rules(path: Optional[Path]) -> Dict[str, Any]:
         return rules
 
     with path.open("r", encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
+        dialect = "excel-tab" if "\t" in f.readline() else "excel"
+        f.seek(0)
+        reader = csv.DictReader(f, dialect=dialect)
         headers = [h.strip() for h in (reader.fieldnames or []) if h]
         rules["headers"] = headers
         h_lower = {h.lower(): h for h in headers}
 
-        src_candidates = ("raw", "variant", "alias", "aliases", "source", "original", "from", "old", "nonstandard", "non_standard", "input", "before", "deprecated", "abbr")
-        dst_candidates = ("canonical", "canonical_term", "standard", "preferred", "preferred_term", "target", "to", "new", "after", "normalized", "official", "full", "term")
+        src_candidates = ("原词", "别名", "原术语", "source_term", "original_term", "old_term", "synonym", "raw", "variant", "alias", "aliases", "source", "original", "from", "old", "nonstandard", "non_standard", "input", "before", "deprecated", "abbr")
+        dst_candidates = ("标准术语", "规范词", "标准词", "standard_term", "target_term", "new_term", "canonical", "canonical_term", "standard", "preferred", "preferred_term", "target", "to", "new", "after", "normalized", "official", "full", "term")
 
         src_col = next((h_lower[c] for c in src_candidates if c in h_lower), None)
         dst_col = next((h_lower[c] for c in dst_candidates if c in h_lower and h_lower[c] != src_col), None)
@@ -695,77 +732,52 @@ def replace_term_in_text(text: str, source: str, target: str) -> str:
     return pattern.sub(target, text)
 
 
-def apply_terms_to_svg(root: ET.Element, figure_name: str, terms_rules: Dict[str, Any]) -> List[Dict[str, str]]:
-    changes: List[Dict[str, str]] = []
-    replacements: List[Tuple[str, str]] = terms_rules.get("replacements", [])
-    if not replacements:
-        return changes
-
+def apply_terms_to_svg(root, figure_name, terms_rules):
+    """Apply simultaneous literal substitutions, including across nested tspan boundaries."""
+    pairs = dict(terms_rules.get("replacements", []))
+    if not pairs:
+        return []
+    locked = set(terms_rules.get("protected_terms", [])) - pairs.keys()
+    def pattern(term):
+        return (r"\b" if re.match("[A-Za-z0-9]", term) else "") + re.escape(term) + (
+            r"\b" if re.search("[A-Za-z0-9]$", term) else "")
+    matcher = re.compile("|".join(pattern(t) for t in sorted(pairs.keys() | locked, key=len, reverse=True)))
+    changes = []
     for elem in root.iter():
         if local_tag(elem.tag) != "text":
             continue
-        before_full = element_text(elem)
-        if not before_full:
+        slots = []
+        def collect(e):
+            if e.text:
+                slots.append((e, "text", e.text))
+            for ch in e:
+                collect(ch)
+                if ch.tail:
+                    slots.append((ch, "tail", ch.tail))
+        collect(elem)
+        before = "".join(v for _, _, v in slots)
+        after = matcher.sub(lambda m: pairs.get(m[0], m[0]), before)
+        if before == after:
             continue
-
-        # Apply to direct text and each tspan text/tail
-        modified = False
-        if elem.text:
-            new_txt = elem.text
-            for src, dst in replacements:
-                new_txt = replace_term_in_text(new_txt, src, dst)
-            if new_txt != elem.text:
-                elem.text = new_txt
-                modified = True
-
-        for child in elem:
-            if child.text:
-                new_txt = child.text
-                for src, dst in replacements:
-                    new_txt = replace_term_in_text(new_txt, src, dst)
-                if new_txt != child.text:
-                    child.text = new_txt
-                    modified = True
-            if child.tail:
-                new_tail = child.tail
-                for src, dst in replacements:
-                    new_tail = replace_term_in_text(new_tail, src, dst)
-                if new_tail != child.tail:
-                    child.tail = new_tail
-                    modified = True
-
-        # Fallback: if a multi-tspan term spanned across tspans, check full text
-        after_full = element_text(elem)
-        if not modified:
-            candidate = before_full
-            for src, dst in replacements:
-                candidate = replace_term_in_text(candidate, src, dst)
-            if candidate != before_full:
-                # Consolidate cleanly into first tspan or elem.text
-                tspans = [c for c in elem if local_tag(c.tag) == "tspan"]
-                if len(tspans) == 1:
-                    tspans[0].text = candidate
-                elif not tspans:
-                    elem.text = candidate
-                after_full = element_text(elem)
-                modified = after_full != before_full
-
-        if modified and after_full != before_full:
-            changes.append(
-                {
-                    "figure": figure_name,
-                    "element_id": elem.get("id") or "",
-                    "before": before_full,
-                    "after": after_full,
-                }
-            )
+        offset = 0
+        boundaries = []
+        for obj, key, val in slots:
+            boundaries.append((obj, key, offset, offset + len(val)))
+            offset += len(val)
+        for m in reversed(list(matcher.finditer(before))):
+            if m[0] not in pairs:
+                continue
+            for obj, key, lo, hi in boundaries:
+                if hi <= m.start() or lo >= m.end():
+                    continue
+                v = getattr(obj, key)
+                setattr(obj, key, v[:max(0, m.start()-lo)] + (pairs[m[0]] if lo <= m.start() else "") + v[m.end()-lo:])
+        changes.append({"figure": figure_name, "element_id": elem.get("id", ""), "before": before, "after": after})
     return changes
 
 
 def resolve_asset_file(asset_ref: str, search_dirs: Sequence[Path]) -> Optional[Path]:
     ref_path = Path(asset_ref)
-    if ref_path.is_file():
-        return ref_path
     for d in search_dirs:
         cand = d / asset_ref
         if cand.is_file():
@@ -773,6 +785,8 @@ def resolve_asset_file(asset_ref: str, search_dirs: Sequence[Path]) -> Optional[
         cand2 = d / ref_path.name
         if cand2.is_file():
             return cand2
+    if ref_path.is_file():
+        return ref_path
     # Deep search by basename
     target_low = ref_path.name.lower()
     for d in search_dirs:
@@ -809,6 +823,7 @@ def parse_assets_map(
                 "asset_id": aid,
                 "source_path": str(resolved) if resolved else asset_ref,
                 "filename": fname,
+                "sha256": hashlib.sha256(resolved.read_bytes()).hexdigest() if resolved else None,
                 "symbol_id": f"asset-{aid}",
                 "viewBox": vb,
                 "format": Path(fname).suffix.lstrip(".").lower() or "svg",
@@ -824,7 +839,7 @@ def parse_assets_map(
         placement: str = "auto",
         explicit_asset_id: Optional[str] = None,
     ) -> None:
-        aid = register_asset(asset_ref, explicit_asset_id)
+        aid = next((k for k,v in assets_registry.items() if v["filename"] == Path(asset_ref).name), None) or register_asset(asset_ref, explicit_asset_id)
         keys = [stage]
         if match_keys:
             keys.extend(match_keys)
@@ -840,7 +855,7 @@ def parse_assets_map(
                 "stage": stage,
                 "match_keys": dedup_keys,
                 "asset_id": aid,
-                "count": max(1, int(count)),
+                "count": int(count),
                 "figures": figures or [],
                 "placement": placement or "auto",
             }
@@ -885,7 +900,7 @@ def parse_assets_map(
             )
             asset_ref = (
                 item.get("asset")
-                or item.get("file")
+                or item.get("filename") or item.get("asset_file") or item.get("file")
                 or item.get("svg")
                 or item.get("icon")
                 or item.get("path")
@@ -896,7 +911,7 @@ def parse_assets_map(
                 asset_ref = asset_lookup[asset_ref]
             if not stage or not asset_ref:
                 continue
-            count = item.get("count") or item.get("quantity") or item.get("n") or 1
+            count = first_val(item, ["count", "quantity", "n", "required_count"], 1)
             figs = item.get("figures") or ([item["figure"]] if isinstance(item.get("figure"), str) else [])
             if figs == ["all"] or figs == ["*"]:
                 figs = []
@@ -934,12 +949,12 @@ def parse_assets_map(
                             add_mapping(str(st), str(fref), count=int(av.get("count", 1)), explicit_asset_id=ak)
 
         handled_structured = False
-        for list_key in ("mappings", "stage_mappings", "bindings", "placements", "rules", "items"):
+        for list_key in ("assets", "mapping", "mappings", "stage_mappings", "bindings", "placements", "rules", "items"):
             if isinstance(raw_map.get(list_key), list):
                 process_mapping_list(raw_map[list_key], asset_lookup)
                 handled_structured = True
 
-        for dict_key in ("stages", "stage_to_asset", "stage_assets", "nodes", "objects"):
+        for dict_key in ("mappings", "mapping", "stage_mappings", "stage_to_icon", "stages", "stage_to_asset", "stage_assets", "nodes", "objects"):
             sub = raw_map.get(dict_key)
             if isinstance(sub, dict):
                 handled_structured = True
@@ -948,13 +963,13 @@ def parse_assets_map(
                         ref = asset_lookup.get(val, val)
                         add_mapping(st_name, ref)
                     elif isinstance(val, dict):
-                        ref = val.get("asset") or val.get("file") or val.get("svg") or val.get("icon") or val.get("path") or ""
+                        ref = val.get("asset") or val.get("file") or val.get("svg") or val.get("icon") or val.get("path") or val.get("asset_id") or val.get("filename") or ""
                         ref = asset_lookup.get(str(ref), str(ref))
                         if ref:
                             add_mapping(
                                 st_name,
                                 ref,
-                                count=int(val.get("count") or val.get("quantity") or 1),
+                                count=int(first_val(val, ["count", "quantity", "required_count"], 1)),
                                 figures=val.get("figures") if isinstance(val.get("figures"), list) else [],
                                 match_keys=val.get("aliases") if isinstance(val.get("aliases"), list) else [],
                                 placement=str(val.get("placement") or "auto"),
@@ -969,12 +984,12 @@ def parse_assets_map(
                 if isinstance(v, str) and (v.lower().endswith(".svg") or v in asset_lookup):
                     add_mapping(k, asset_lookup.get(v, v))
                 elif isinstance(v, dict):
-                    ref = v.get("asset") or v.get("file") or v.get("svg") or v.get("icon") or v.get("path")
+                    ref = v.get("asset") or v.get("file") or v.get("svg") or v.get("icon") or v.get("path") or v.get("asset_id")
                     if ref:
                         add_mapping(
                             k,
                             asset_lookup.get(str(ref), str(ref)),
-                            count=int(v.get("count") or v.get("quantity") or 1),
+                            count=int(first_val(v, ["count", "quantity", "required_count"], 1)),
                             figures=v.get("figures") if isinstance(v.get("figures"), list) else [],
                             match_keys=v.get("aliases") if isinstance(v.get("aliases"), list) else [],
                             placement=str(v.get("placement") or "auto"),
@@ -1084,27 +1099,29 @@ def build_parent_map(root: ET.Element) -> Dict[ET.Element, ET.Element]:
     return {child: parent for parent in root.iter() for child in parent}
 
 
-def cumulative_translate(elem: ET.Element, parent_map: Dict[ET.Element, ET.Element]) -> Tuple[float, float]:
-    tx, ty = 0.0, 0.0
-    cur: Optional[ET.Element] = elem
-    while cur is not None:
-        dx, dy = parse_translate(cur.get("transform"))
-        tx += dx
-        ty += dy
-        cur = parent_map.get(cur)
-    return (tx, ty)
-
-
-def strip_conflicting_style_blocks(root: ET.Element, style_cfg: Dict[str, Any]) -> None:
-    """Neutralize old font-family/color overrides inside embedded <style> blocks."""
-    target_font = style_cfg["typography"]["font_family"]
-    for elem in list(root.iter()):
-        if local_tag(elem.tag) == "style" and elem.text:
-            css = elem.text
-            css = re.sub(r"font-family\s*:[^;{}]+;?", f"font-family: {target_font};", css, flags=re.I)
-            # Remove conflicting fill/stroke/font-size declarations so unified attributes take effect
-            css = re.sub(r"(?<![a-zA-Z-])(fill|stroke|stroke-width|font-size)\s*:[^;{}]+;?", "", css, flags=re.I)
-            elem.text = css
+def isolate_style(root):
+    # Resolve simple embedded classes before changing the diagram. Keep geometry,
+    # visibility, non-diagram fills and unrelated CSS intact.
+    rules = []
+    for css in root.iter(qtag("style")):
+        for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css.text or ""):
+            for sel in selector.split(","):
+                m = re.fullmatch(r"(\w+)?([.#])?([\w-]+)?", sel.strip())
+                if m and any(m.groups()):
+                    rules.append((m.groups(),parse_inline_style(body)))
+    for el in root.iter():
+        style = {}
+        for (tag, kind, name), props in rules:
+            if tag and tag != local_tag(el.tag):
+                continue
+            if kind == "#" and name != el.get("id"):
+                continue
+            if kind == "." and name not in el.get("class","").split():
+                continue
+            style.update(props)
+        if style:
+            style.update(parse_inline_style(el.get("style")))
+            el.set("style",serialize_inline_style(style))
 
 
 def match_stage_mapping(
@@ -1134,24 +1151,15 @@ def match_stage_mapping(
             continue
         eligible.append(m)
 
-    # Pass 1: exact normalized match
-    for m in eligible:
+    # Figure-specific rules take precedence over the generic stage rule.
+    for m in sorted(eligible, key=lambda x: not x.get("figures")):
         mkeys = [norm_key(k) for k in m.get("match_keys", [m["stage"]])]
         for ct in candidate_texts:
             if ct in mkeys:
                 return m
 
-    # Pass 2: token / substring match (longest key first)
-    best: Optional[Tuple[int, Dict[str, Any]]] = None
-    for m in eligible:
-        mkeys = [norm_key(k) for k in m.get("match_keys", [m["stage"]]) if len(norm_key(k)) >= 3]
-        for mk in mkeys:
-            for ct in candidate_texts:
-                if mk in ct or ct in mk:
-                    score = min(len(mk), len(ct))
-                    if best is None or score > best[0]:
-                        best = (score, m)
-    return best[1] if best else None
+    # Ambiguous substrings (e.g. Wash / Prewash) must never place an icon.
+    return None
 
 
 def unify_single_svg(
@@ -1179,7 +1187,7 @@ def unify_single_svg(
     term_changes = apply_terms_to_svg(root, svg_path.name, terms_rules)
 
     # Step 2: Clean embedded <style> blocks
-    strip_conflicting_style_blocks(root, style_cfg)
+    isolate_style(root)
 
     # Step 3: Build parent map & detect nodes, background rects, texts, connectors
     parent_map = build_parent_map(root)
@@ -1230,8 +1238,8 @@ def unify_single_svg(
             ):
                 arrow_heads.append(elem)
                 continue
-            tx, ty = cumulative_translate(elem, parent_map)
-            abs_bbox = (bbox[0] + tx, bbox[1] + ty, bbox[2], bbox[3])
+            matrix = world_matrix(elem, parent_map)
+            abs_bbox = world_box(matrix, bbox)
             parent = parent_map.get(elem)
             parent_is_group = parent is not None and local_tag(parent.tag) == "g" and parent is not root
             node_shapes.append(
@@ -1241,7 +1249,7 @@ def unify_single_svg(
                     "parent_is_group": parent_is_group,
                     "local_bbox": bbox,
                     "abs_bbox": abs_bbox,
-                    "translate": (tx, ty),
+                    "matrix": matrix,
                     "element_id": elem.get("id") or "",
                     "group_id": (parent.get("id") or "") if parent_is_group else "",
                     "data_stage": elem.get("data-stage") or (parent.get("data-stage") if parent_is_group else "") or "",
@@ -1257,14 +1265,14 @@ def unify_single_svg(
             ):
                 connectors.append(elem)
         elif tag == "text":
-            tx, ty = cumulative_translate(elem, parent_map)
-            x = (parse_number(elem.get("x")) or 0.0) + tx
-            y = (parse_number(elem.get("y")) or 0.0) + ty
+            matrix = world_matrix(elem, parent_map)
+            x,y = point(matrix, parse_number(elem.get("x")) or 0, parse_number(elem.get("y")) or 0)
             fs = parse_number(get_effective_prop(elem, "font-size")) or 12.0
             texts.append(
                 {
                     "elem": elem,
                     "parent": parent_map.get(elem),
+                    "matrix": matrix,
                     "abs_x": x,
                     "abs_y": y,
                     "orig_font_size": fs,
@@ -1274,20 +1282,18 @@ def unify_single_svg(
                 }
             )
 
-    # Associate texts with node shapes (prefer same <g> parent, then point-in-bbox)
+    sibling_count = Counter(n["parent"] for n in node_shapes)
     for tinfo in texts:
-        best_node = None
-        for ninfo in node_shapes:
-            if ninfo["parent_is_group"] and tinfo["parent"] is ninfo["parent"]:
-                best_node = ninfo
-                break
-        if best_node is None:
-            for ninfo in node_shapes:
-                bx, by, bw, bh = ninfo["abs_bbox"]
-                if (bx - 6) <= tinfo["abs_x"] <= (bx + bw + 6) and (by - 6) <= tinfo["abs_y"] <= (by + bh + 12):
-                    best_node = ninfo
-                    break
-        if best_node is not None:
+        x, y = tinfo["abs_x"], tinfo["abs_y"]
+        options = []
+        for node in node_shapes:
+            bx, by, bw, bh = node["abs_bbox"]
+            together = node["parent_is_group"] and tinfo["parent"] is node["parent"]
+            inside = bx-2 <= x <= bx+bw+2 and by-2 <= y <= by+bh+2
+            if inside or (together and sibling_count[node["parent"]] == 1):
+                options.append(((not inside, not together, bw*bh, abs(bx+bw/2-x)), node))
+        if options:
+            best_node = min(options, key=lambda v:v[0])[1]
             tinfo["assigned_node"] = best_node
             best_node["texts"].append(tinfo)
 
@@ -1330,13 +1336,20 @@ def unify_single_svg(
 
         ninfo["stage_label"] = stage_label
         ninfo["raw_stage_label"] = raw_stage_label
-        skey = norm_key(stage_label) or f"node_{idx + 1}"
+        keys = [norm_key(k) for k in (ninfo["data_stage"], stage_label, raw_stage_label, ninfo["element_id"], ninfo["group_id"]) if k]
+        skey = next((k for k in keys if k in stage_styles), norm_key(stage_label) or f"node_{idx + 1}")
+        ninfo["elem"].set("data-series-key", skey)
+        ninfo["elem"].set("data-series-node", str(idx + 1))
         ninfo["stage_key"] = skey
 
         # Check terms.csv explicit color override
         term_color = terms_rules.get("term_colors", {}).get(skey)
         if skey not in stage_styles:
-            fill_color = term_color or palette_list[used_count % len(palette_list)]
+            if term_color:
+                fill_color = term_color
+            else:
+                used_fills = Counter(st.get("fill") for st in stage_styles.values() if st.get("fill"))
+                fill_color = min(palette_list, key=lambda c: used_fills[c])
             used_count += 1
             stage_styles[skey] = {
                 "fill": fill_color,
@@ -1356,14 +1369,15 @@ def unify_single_svg(
         set_visual_prop(elem, "stroke", st_rule["stroke"])
         set_visual_prop(elem, "stroke-width", stroke_w_str)
         if local_tag(elem.tag) == "rect":
-            elem.set("rx", rx_str)
-            elem.set("ry", rx_str)
+            set_visual_prop(elem,"rx",rx_str)
+            set_visual_prop(elem,"ry",rx_str)
 
     # Step 7: Unify connectors & arrows (never fill open paths/lines)
     conn_stroke = style_cfg["connectors"]["stroke"]
     conn_w_str = fmt_num(style_cfg["connectors"]["stroke_width"])
     arrow_fill = style_cfg["connectors"].get("arrow_fill") or conn_stroke
     for conn in connectors:
+        conn.set("data-series-role", "connector")
         set_visual_prop(conn, "stroke", conn_stroke)
         set_visual_prop(conn, "stroke-width", conn_w_str)
         set_visual_prop(conn, "stroke-linecap", "round")
@@ -1415,13 +1429,19 @@ def unify_single_svg(
                 target_weight = "400"
                 target_fill = choose_readable_text(bg_color, muted_text)
 
+        role = ("label" if is_primary_line else "caption") if tinfo["assigned_node"] is not None else ("title" if is_title else "caption")
+        telem.set("data-series-role", role)
+        if tinfo["assigned_node"]:
+            telem.set("data-series-node", tinfo["assigned_node"]["elem"].get("data-series-node"))
         set_visual_prop(telem, "font-family", font_family)
         set_visual_prop(telem, "font-size", fmt_num(target_size))
         set_visual_prop(telem, "font-weight", target_weight)
         set_visual_prop(telem, "fill", target_fill)
-        for child in telem:
+        for child in telem.iter():
             if local_tag(child.tag) == "tspan":
                 set_visual_prop(child, "font-family", font_family)
+                if not child.get("baseline-shift"):
+                    set_visual_prop(child,"font-size",fmt_num(target_size))
                 if child.get("fill") or "fill" in parse_inline_style(child.get("style")):
                     set_visual_prop(child, "fill", target_fill)
 
@@ -1446,9 +1466,24 @@ def unify_single_svg(
             warnings.append(f"Asset file missing for {asset_id}: {src}")
             return None
         aroot = ET.parse(src).getroot()
+        if ainfo.get("sha256") and hashlib.sha256(src.read_bytes()).hexdigest() != ainfo["sha256"]:
+            raise ValueError(f"Changed asset source: {src.name}")
+        isolate_style(aroot)
         wrapper, avb = harmonize_asset_subtree(aroot, style_cfg)
+        ids = {e.get("id"): sym_id+"-"+e.get("id") for e in wrapper.iter() if e.get("id")}
+        for el in wrapper.iter():
+            for key, val in list(el.attrib.items()):
+                if key == "id":
+                    el.set(key,ids[val])
+                else:
+                    for k,v in ids.items():
+                        val = val.replace(f"url(#{k})",f"url(#{v})")
+                        if key.endswith("href") and val == "#"+k:
+                            val = "#"+v
+                    el.set(key,val)
         wrapper.set("id", sym_id)
         wrapper.set("data-asset-id", asset_id)
+        wrapper.set("data-source-sha256", ainfo.get("sha256") or "")
         wrapper.set("data-asset-file", ainfo.get("filename", src.name))
         wrapper.set("data-viewbox", " ".join(fmt_num(v) for v in avb))
         # Remove previous definition with same id if re-running on an already unified SVG
@@ -1475,6 +1510,10 @@ def unify_single_svg(
             asset_id = rule["asset_id"]
             count = int(rule.get("count", 1))
             matched_mapping_stages.add(rule["stage"])
+            if count == 0:
+                continue
+            if count < 0:
+                raise ValueError("Negative asset count")
 
             res = ensure_asset_in_defs(asset_id)
             if res is None:
@@ -1482,7 +1521,7 @@ def unify_single_svg(
             sym_id, (avx, avy, avw, avh) = res
             stage_styles[ninfo["stage_key"]]["asset_id"] = asset_id
 
-            if replace_existing_icons and ninfo["parent_is_group"]:
+            if replace_existing_icons and ninfo["parent_is_group"] and sibling_count[ninfo["parent"]] == 1:
                 for ch in list(ninfo["parent"]):
                     cls_l = (ch.get("class") or "").lower()
                     role_l = (ch.get("data-role") or "").lower()
@@ -1502,7 +1541,7 @@ def unify_single_svg(
             # Check vertical headroom above first text inside the node
             first_text_y = min((t["abs_y"] for t in ninfo["texts"]), default=by + bh * 0.65)
             first_text_size = ninfo["texts"][0]["orig_font_size"] if ninfo["texts"] else label_size
-            approx_text_top = first_text_y - label_size
+            approx_text_top = first_text_y - label_size * (abs(ninfo["matrix"][3]) or 1)
             headroom_top = approx_text_top - by
 
             if placement == "auto":
@@ -1520,12 +1559,12 @@ def unify_single_svg(
                 if chosen_slot in ("left", "right"):
                     sz = min(sz, max_sz_by_w, max(14.0, bh - 10.0))
 
-            sz = max(12.0, sz)
+            sz = max(1.0, min(sz, (bw-10-gap*(count-1))/count))
             total_w = count * sz + (count - 1) * gap
 
             if chosen_slot == "top":
                 start_x = bx + (bw - total_w) / 2.0
-                start_y = by + max(4.0, (headroom_top - sz) / 2.0)
+                start_y = by + max(3.0, (headroom_top - sz) / 2.0)
             elif chosen_slot == "right":
                 start_x = bx + bw - total_w - 8.0
                 start_y = by + (bh - sz) / 2.0
@@ -1548,13 +1587,13 @@ def unify_single_svg(
                         text_left = tinfo["abs_x"] - approx_tw / 2.0
                         if text_left < icon_right_edge:
                             avail_center = icon_right_edge + (bx + bw - 6.0 - icon_right_edge) / 2.0
-                            new_local_x = avail_center - ninfo["translate"][0]
+                            new_local_x = (avail_center - tinfo["matrix"][4]) / (tinfo["matrix"][0] or 1)
                             telem.set("x", fmt_num(new_local_x))
                             for ch in telem:
                                 if local_tag(ch.tag) == "tspan" and ch.get("x") is not None:
                                     ch.set("x", fmt_num(new_local_x))
                     elif anchor == "start" and tinfo["abs_x"] < icon_right_edge:
-                        new_local_x = icon_right_edge - ninfo["translate"][0]
+                        new_local_x = (icon_right_edge - tinfo["matrix"][4]) / (tinfo["matrix"][0] or 1)
                         telem.set("x", fmt_num(new_local_x))
 
             if asset_layer is None:
@@ -1578,6 +1617,7 @@ def unify_single_svg(
                         "data-asset-file": assets_registry[asset_id].get("filename", ""),
                         "data-stage": rule["stage"],
                         "data-instance-index": str(c_idx + 1),
+                        "data-series-node": ninfo["elem"].get("data-series-node"),
                     },
                 )
                 ET.SubElement(
@@ -1613,10 +1653,10 @@ def unify_single_svg(
                 )
 
     asset_map["figure_instances"][out_path.name] = placed_counts
+    asset_map.setdefault("placements", {})[out_path.name] = placements_log
 
     # Write well-formed UTF-8 SVG
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    ET.indent(tree, space="  ")
     tree.write(out_path, encoding="utf-8", xml_declaration=True)
 
     return {
@@ -1676,7 +1716,10 @@ def main() -> int:
         reuse_config=reuse_cfg,
     )
 
-    terms_rules = load_terms_rules(Path(args.terms) if args.terms else None)
+    terms_rules = load_terms_rules(Path(args.terms)) if args.terms else style_cfg.get("terms", load_terms_rules(None))
+    if args.terms:
+        terms_rules["source_file"] = Path(args.terms).name
+    style_cfg["terms"] = terms_rules
 
     search_dirs: List[Path] = []
     if args.assets_dir:
@@ -1693,6 +1736,8 @@ def main() -> int:
 
     asset_map = parse_assets_map(raw_assets_map, search_dirs, args.case_id)
 
+    if raw_assets_map and not asset_map["stage_mappings"] and "stage_mappings" not in raw_assets_map:
+        raise ValueError("No bindings parsed. Read assets_map and supply normalized stage_mappings.")
     # Also incorporate any term->asset bindings from terms.csv if not already mapped
     for t_key, a_ref in terms_rules.get("term_assets", {}).items():
         if not any(norm_key(m["stage"]) == t_key for m in asset_map["stage_mappings"]):
@@ -1724,6 +1769,8 @@ def main() -> int:
     style_out_path.parent.mkdir(parents=True, exist_ok=True)
     style_out_path.write_text(json.dumps(style_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    for record in asset_map["assets"].values():
+        record["source_path"] = record["filename"]
     asset_map_out_path = Path(args.asset_map_out) if args.asset_map_out else (out_dir / "asset_map.json")
     asset_map_out_path.parent.mkdir(parents=True, exist_ok=True)
     asset_map_out_path.write_text(json.dumps(asset_map, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

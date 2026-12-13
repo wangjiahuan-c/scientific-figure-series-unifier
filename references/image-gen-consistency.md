@@ -1,37 +1,17 @@
-# Image-Generation Model Consistency Protocol (Track 2 / Hybrid)
+# 生图模型与矢量排版
 
-Use this protocol **only** when a test case supplies raster figures (`.png`/`.jpg`/`.webp`), requests newly generated raster illustrations, or explicitly instructs invoking an image-generation model declared in `environment/resources.yaml`. When inputs are editable `.svg` diagrams and `output_contract` expects editable SVG (+ optional PNG preview), stay on Track 1 (`scripts/unify_series.py`) to avoid destroying vector editability and text accuracy.
+读取环境资源清单、工具帮助及案例的模型要求，按现场支持的模型、参数、参考图数量和尺寸调用。不得假定接口可用或在包内保存凭证。
 
-## 1. Check Available Image-Generation Resources First
-Before composing prompts or API calls:
-1. Read `environment/resources.yaml` (discovered by `scripts/inspect_case.py`).
-2. Identify the exact model name, endpoint, CLI wrapper, or Python helper provided by the environment, along with supported capabilities:
-   - Text-to-image only vs. image-to-image / edit / multi-reference conditioning
-   - Seed locking (`seed`) and explicit aspect ratio / resolution parameters (`width`, `height`, `aspect_ratio`)
-   - Request limits and timeouts (stay well within the 64-request / 900s Harbor budget)
-3. Never hardcode credentials, tokens, or external endpoints that are not provided in the runtime environment.
+1. 在工作区列出各图的 `name`、`orientation`、`node_count`、`description` 和 `labels`，写成 JSON 数组。描述中逐图锁定节点关系、对象数量、位置与保留区域。参考图只贡献样式，给定素材只绑定指定对象。按实际输入传参，缺失的可选参数删除。
+   
+```sh
+python3 -B "$S/scripts/build_gen_spec.py" --case-id "$CASE_ID" \
+  --figures-json /app/work/figures.json --style "$STYLE" --assets-map "$MAP" \
+  --references "$REF" --terms "$TERMS" --out-dir /app/work/images \
+  --spec-out /app/work/gen_spec.json
+```
 
-## 2. Compile a Reusable Generation Specification
-Run `scripts/build_gen_spec.py` to turn `style.json`, `assets_map.json`, `terms.csv`, and figure descriptors into a single reusable `gen_spec.json` (`series-image-gen-spec/v1`):
-- **Style Bible**: Locks exact background hex, primary/secondary/accent/stroke hexes, stroke weight, flat-vector aesthetic, and font family across all figures.
-- **Asset Anchor Bindings**: Binds every specified stage/object to its reference asset image and exact required instance count.
-- **Layout Lock**: Explicitly locks canvas orientation (`landscape`/`portrait`) and exact node/object count for each figure.
-- **Terminology Lock**: Lists every protected scientific term and canonical replacement from `terms.csv`.
-- **Shared Negative Prompt**: Suppresses 3D glossy drift, mixed fonts, garbled text, rotated layouts, and invented objects.
-
-## 3. Anchored Multi-Figure Generation Workflow
-1. **Generate or lock Figure 1 (Anchor Figure)** first using the style reference image(s) + asset reference image(s) + compiled prompt from `gen_spec.json` (with a fixed `seed` if the API supports it).
-2. **Inspect the Anchor Figure** before generating the rest of the series:
-   - Check orientation / aspect ratio matches the source figure.
-   - Check exact object/node count and presence of every mandated asset.
-   - Check color harmony against `style.json` and legibility of every text label.
-3. **Propagate Anchor to Subsequent / Added / Replaced Figures**:
-   - Pass BOTH the confirmed style/asset references AND Figure 1 as the visual style anchor when generating Figure 2, Figure 3, or any newly added/replaced figure.
-   - Keep `style_clause`, `negative_prompt`, resolution scale, and style-strength parameters identical across the series.
-   - Save the confirmed anchor path, prompt spec, seed, and `style_config.json` + `asset_map.json` in `/app/output` so future turns can reuse them verbatim.
-
-## 4. Handling Raster Text Fidelity (Hybrid Fallback)
-Image-generation models frequently misspell dense scientific labels (chemical formulas, units like `37 °C`, `pH 7.4`, gene/protein names). If a generated raster figure has acceptable illustration style/assets but garbled or misspelled text:
-- Do NOT ship garbled scientific text.
-- Either regenerate with explicit `text-free / clean label zones` and overlay crisp, exact scientific labels programmatically (using SVG wrapper + `<image>` + `<text>` or Pillow with the canonical font), OR retry once with tighter prompt constraints.
-- Document the actual workflow and any retries honestly in `result.json`.
+2. 读取生成规格并逐图校订提示。只生成任务允许新增或重绘的部分。给定图标须精确复用时，从原件嵌入，不让模型猜画。保留科学数据、连线和标签的独立矢量层。任务要求整幅生图时，将原图与样式参考一同传给编辑模型，指明只允许改变的视觉属性，使用原始宽高比，并预留无字区。
+3. **实际调用环境生图工具**。先处理一张锚点图，核对对象、数量、位置、色板和绘制手法后，以此图和原始素材共同约束后续图。若工具支持 seed，固定并记录它。新增或替换时继续使用已确认的锚点和样式，不能把上一张的科学内容带入新图。
+4. 打开每份工具返回的图，核对节点数、对象、方向、颜色、标记和拼写。优先局部修复有误区域。文字不可靠时取得无字底图并叠加准确可编辑的文字。要求 SVG 时保留真实矢量对象，不把整张位图伪装成可编辑 SVG。
+5. 保存实际模型名称、参数、使用的锚点与素材来源，交付要求的图和配置。记录调用失败或无法验证的部分。没有模型时按允许的 SVG 编辑路径完成可做部分。仅编译提示或运行渲染器不构成生图。

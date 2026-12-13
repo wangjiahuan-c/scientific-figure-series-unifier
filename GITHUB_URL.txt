@@ -1,2 +1,1 @@
-https://github.com/wangjiahuan-c/scientific-figure-series-unifier
-SKILL.md
+https://github.com/wangjiahuan-c/scientific-figure-series-unifier/tree/g01-v2

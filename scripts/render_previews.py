@@ -391,7 +391,7 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
                     if closed:
                         draw.line([pts[-1], pts[0]], fill=stroke, width=sw)
         elif tag == "text":
-            txt = " ".join(t.strip() for t in el.itertext() if t and t.strip())
+            txt = "".join(el.itertext()).strip()
             if txt:
                 x = parse_number(el.get("x")) or 0.0
                 y = parse_number(el.get("y")) or 0.0
@@ -421,11 +421,14 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
 
 
 def detect_backend(preferred: str = "auto") -> Optional[str]:
-    order = ["cairosvg", "rsvg-convert", "resvg", "inkscape", "magick", "convert", "pillow-fallback"]
+    order = ["browser", "cairosvg", "rsvg-convert", "resvg", "inkscape", "magick", "convert", "pillow-fallback"]
     if preferred != "auto":
         order = [preferred] + [b for b in order if b != preferred]
     for b in order:
-        if b == "cairosvg":
+        if b == "browser":
+            if shutil.which("node") and subprocess.run(["node","-e","require.resolve('playwright')"],capture_output=True).returncode==0:
+                return b
+        elif b == "cairosvg":
             try:
                 import cairosvg  # type: ignore  # noqa: F401
                 return b
@@ -437,6 +440,8 @@ def detect_backend(preferred: str = "auto") -> Optional[str]:
                 return b
             except Exception:
                 continue
+        elif b=="convert" and sys.platform=="win32":
+            continue
         elif shutil.which(b):
             return b
     return None
@@ -496,12 +501,20 @@ def main() -> int:
         return 1
 
     for svg_path in unique_svgs:
+        issues = []
         png_path = out_dir / f"{svg_path.stem}.png"
         used_backend = backend
         rendered = False
         err_msg = None
         try:
-            if backend == "cairosvg":
+            if backend == "browser":
+                cmd = ["node",str(Path(__file__).with_name("browser_preview.js")),str(svg_path),str(png_path),str(args.scale),bg or "white"]
+                proc = subprocess.run(cmd, capture_output=True,text=True,encoding="utf8",timeout=45)
+                if proc.returncode:
+                    raise RuntimeError(proc.stderr)
+                issues = json.loads(proc.stdout)
+                rendered = True
+            elif backend == "cairosvg":
                 rendered = render_with_cairosvg(svg_path, png_path, args.scale, bg)
             elif backend == "pillow-fallback":
                 rendered = render_with_pillow_fallback(svg_path, png_path, args.scale, bg)
@@ -511,6 +524,18 @@ def main() -> int:
             err_msg = str(exc)
             rendered = False
 
+        if not rendered and backend == "browser":
+            for alternative in ["cairosvg", "rsvg-convert", "resvg", "inkscape", "magick"]:
+                try:
+                    if alternative == "cairosvg":
+                        rendered = render_with_cairosvg(svg_path, png_path, args.scale, bg)
+                    elif shutil.which(alternative):
+                        rendered = render_with_cli(alternative, svg_path, png_path, args.scale, bg)
+                    if rendered:
+                        used_backend = alternative
+                        break
+                except Exception as exc:
+                    err_msg = str(exc)
         # Fallback to pillow if primary CLI failed unexpectedly
         if not rendered and backend != "pillow-fallback":
             try:
@@ -528,13 +553,14 @@ def main() -> int:
                 "svg": str(svg_path),
                 "png": str(png_path),
                 "backend": used_backend,
+                "layout_issues": issues,
                 "png_check": check,
             }
         )
 
     report = {
         "status": "completed" if ok_all else "partial_failure",
-        "backend": backend,
+        "backend": ",".join(sorted({r["backend"] for r in results})),
         "rendered_count": sum(1 for r in results if r["png_check"].get("valid")),
         "total_svgs": len(unique_svgs),
         "rendered": results,

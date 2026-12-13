@@ -249,7 +249,8 @@ def extract_asset_filenames_from_map(data: Any) -> Set[str]:
             for k, v in obj.items():
                 if isinstance(k, str) and any(k.lower().endswith(ext) for ext in SVG_EXTS | RASTER_EXTS):
                     names.add(Path(k).name.lower())
-                scan(v)
+                if k not in ("figure","figures","series","applies_to"):
+                    scan(v)
         elif isinstance(obj, list):
             for item in obj:
                 scan(item)
