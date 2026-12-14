@@ -86,7 +86,7 @@
         "stroke_width": { "type": "number" },
         "stroke": { "type": "string" },
         "accent_fill": { "type": "string" },
-        "placement": { "type": "string", "enum": ["auto", "left", "top", "right", "top-left"] }
+        "placement": { "type": "string", "enum": ["auto", "left", "top", "right", "top-left", "above"] }
       }
     },
     "stage_styles": {

@@ -2,65 +2,69 @@
 
 ## 好任务
 
-本 Skill 面向论文、技术报告与学术汇报中的**多图系列科研插图统一化与资产复用任务**，特别覆盖以下四类高频场景：
-1. **系列图视觉风格统一**：将同一研究中的多张独立流程图、实验管线图或机理示意图（如 `series_a.svg`、`series_b.svg`、`series_c.svg`）统一到同一套配色方案、边框线宽、圆角半径、箭头样式与字体层级下；
-2. **指定对象与图标素材复用**：依据 `assets_map.json` 等映射规则，将给定可复用图标素材（如 `sample_tube.svg`、`incubator.svg`、`plate_reader.svg`）按指定阶段、对象与精确数量注入整套图稿，并同步统一素材自身的配色与线宽；
-3. **跨图科学术语规范与保护**：依据 `terms.csv` 完成别名到标准术语的精准归一化，同时锁死受保护的科学实体、数值与单位（如 `PBS buffer`、`pH 7.4`、`37 °C`、`OD450`）不被误改或遗漏；
-4. **新增或替换图稿的增量复用**：当论文返修或实验扩展需要新增一张图或替换其中一张图时，直接复用已确认的 `style_config.json` 与 `asset_map.json`，确保新图与旧图在同类对象画法、配色、图标与字体上零漂移。
+本 Skill 面向论文、技术报告与学术汇报中的**多图系列科研插图统一化与资产复用任务**，覆盖四类高频核心场景：
+1. **系列图视觉风格统一**：将同一研究中的多张异构科研流程图、实验管线图或机理示意图（含矩形、圆形、多边形及闭合 `<path>` 节点、大分组框/泳道、局部 CSS `<style>` 与 CSS3 命名色）统一到给定配色方案、描边线宽、圆角、箭头与字体层级下，同时不破坏原有科学含义、横纵版式、节点数与装饰元素；
+2. **指定对象与图标素材复用**：依据 `assets_map.json` 将给定可复用图标素材（如 `sample_tube.svg`、`incubator.svg`、`plate_reader.svg`）按指定阶段、对象与精确数量（区分单节点数量 `per_node` 与整图配额 `per_figure`）注入整套图稿，清理旧占位图标并防止中英文标签与图标重叠；
+3. **跨图科学术语规范与保护**：依据 `terms.csv` 实现跨 `<tspan>` 边界的别名到标准术语单遍替换，同时锁死受保护的科学实体、数值与单位（如 `PBS buffer`、`pH 7.4`、`37 °C`、`OD450`）不被误改或遗漏；
+4. **新增或替换图稿的增量复用**：当返修或扩展实验需新增或替换其中一张图时，直接复用已确认的 `style_config.json` 与 `asset_map.json`，确保新图与旧图在同类对象画法、配色、图标与字体上零漂移。
 
 **典型输入与期望产出**：
 - **典型输入**：`/input/case.json`（含 `case_id` 与 `output_contract`）、`task.md`、系列图稿（`.svg` 向量图稿或栅格图稿）、`style.json`、可选的 `assets_map.json` 及图标素材文件、可选的 `terms.csv`，以及运行环境说明 `environment/resources.yaml`。
-- **期望产出**：实际生成的风格统一系列图稿（可编辑 `.svg` 及按契约要求的 `.png` 预览图）、可直接复用于新增/替换图稿的 `style_config.json` 与 `asset_map.json`（栅格生图轨道额外产出 `gen_spec.json`）、以及完整满足 `output_contract` 的 `/app/output/result.json`。
+- **期望产出**：实际生成的风格统一系列图稿（可编辑 `.svg` 及按契约要求的 `.png` 预览图）、可直接复用于新增/替换图稿的 `style_config.json` 与 `asset_map.json`（生图轨道额外产出 `gen_spec.json`）、以及严格满足 `output_contract` 的 `/app/output/result.json`。
 
 **明确不处理的情况**：
-- 不自行捏造或改写科研实验结论、定量数据、节点拓扑结构或流程步骤；
-- 不以主观“顶刊滤镜”或复杂 3D 装饰特效替代输入的显式样式规范与科学可读性；
-- 不在缺乏运行环境生图模型凭据/配置时伪造外部生图调用或未执行的视觉检查。
+- 不自行捏造或改写科研实验结论、定量数值、节点拓扑或流程步骤；
+- 不以主观“顶刊滤镜”或复杂 3D 特效覆盖输入给定的样式规范；
+- 不在运行环境未配置生图模型时把提示词编译或 SVG 转 PNG 伪报为模型生图，也不伪造未执行的视觉检查。
 
-**为什么值得做**：科研论文写作与组会汇报中，多张配图往往由不同作者、在不同时间或不同软件中绘制，手动逐张对齐配色、字体、圆角、箭头与图标耗时极高，且一旦增删单张图极易出现视觉割裂。将“契约解析 → 规则锁定 → 确定性统一/锚定生图 → 自动质检 → 配置持久化复用”固化为可复用 Skill，既能保住 100% 的科学内容准确性，又能把多图风格一致性变成可审计、可复用的工程流程。
+**为什么值得做**：科研论文多张插图常由不同工具或不同阶段绘制，手动逐张对齐配色、字体、圆角、箭头、图标与术语耗时高，且增删单图时极易出现视觉割裂或遗漏。通过模块化确定性工具带 + 强制目视比对与独立取证质检，可在零破坏科学内容的前提下实现跨图一致与增量零漂移复用。
 
 ---
 
 ## 好作品
 
-本 Skill 采用**“清晰路由 + 纯标准库确定性工具链 + 闭环自检”**的模块化架构，全部文件为 UTF-8 纯文本，核心脚本零第三方依赖，适配 Harbor / DeepSeek Harness 运行环境（挂载路径 `/skills/weekly-skill` 或 `/app/submission`）：
+本 Skill 采用**“透明分步 Agent 工作流 + 纯标准库确定性工具带 + 并排目视校验 + 独立取证审计”**架构，全包 17 个纯 UTF-8 文本文件（无二进制、无缓存、无外部依赖），适配 Harbor / DeepSeek Harness 运行约定（`/skills/weekly-skill` 或 `/app/submission`）：
 
-### 文件分工
-- `SKILL.md`：Skill 主入口，含规范 YAML frontmatter、运行路径自适应解析、硬性不变量声明、双轨路由决策树及 5 阶段执行命令。
-- `scripts/inspect_case.py`（阶段 1 勘察）：一次扫描 `/input/case.json`、`task.md`、`environment/resources.yaml`、全部输入文件与历史复用配置，自动区分系列图 SVG 与可复用图标 SVG，提取各图 `viewBox`、横纵版式方向、流向、节点数、文本标签、已有字体/颜色，并探测当前容器可用的 PNG 渲染后端与生图能力。
-- `scripts/unify_series.py`（Track 1 向量统一核心引擎）：
-  - **多格式自适应解析**：兼容扁平与嵌套 `style.json`、字典/列表/嵌套结构 `assets_map.json`、别名映射/受保护列表/分类绑定 `terms.csv`；
-  - **三层 SVG 样式统一**：同步处理 `<style>` CSS 规则、内联 `style="..."` 与 XML 属性，确保统一字体、颜色、线宽与圆角真正生效；
-  - **语义角色与对比度保护**：保留开放连线/箭头的 `fill="none"`，按归一化阶段名跨图锁定一致配色，并基于相对亮度计算自动切换高对比度文字色（避免深底黑字）；
-  - **非侵入式素材注入**：将图标素材风格对齐后存入 `<defs><g id="asset-...">`，以 `<use>` 按精确 `count` 实例化到独立 `unified-assets` 图层，结合节点内部文本位置自动选择 `top` / `left` / `above` 防重叠槽位，且不破坏原图 `<rect>` 节点计数与版式方向；
-  - **增量配置导出与复用**：输出规范化 `style_config.json`（含 `stage_styles` 映射表）与 `asset_map.json`（含 `figure_instances`），新增/替换图稿时通过 `--reuse-config` 零漂移继承。
-- `scripts/render_previews.py`（预览渲染与校验）：按 `cairosvg` → `rsvg-convert` → `resvg` → `inkscape` → ImageMagick → `Pillow` 兜底顺序自动选择最高保真渲染器，渲染后直接校验 PNG 文件头与 IHDR 宽高并如实回报所用后端。
-- `scripts/build_gen_spec.py`（Track 2 栅格/生图模型编译）：当案例提供栅格输入或显式要求调用 `environment/resources.yaml` 中的生图模型时，将 `style.json`、`assets_map.json`、`terms.csv` 与布局锁编译为可复用的 `gen_spec.json`（统一 Style Bible、资产锚点数量、负面提示词与首图锚定传播协议）。
-- `scripts/verify_series.py`（阶段 5 自动质检与契约审计）：围绕评分四大维度自动校验 XML 合法性、横纵方向与节点/文本数量零篡改、跨图字体/描边/阶段配色一致性、`<use>` 引用完整性、指定素材与精确数量、术语替换与保护、PNG 有效性及 `result.json` 对 `output_contract` 的覆盖率；失败时返回非零退出码并输出精准错误清单驱动修复闭环。
-- `references/`（3 份规则手册）与 `templates/`（3 份 JSON Schema / 模板）：沉淀 SVG 样式层级与对比度规则、生图锚定协议及 `result.json` 契约清单，减少 Agent 在长上下文中的判断偏差。
-
-### 如何调用与复用到新案例
-1. 首次处理新系列图时，Agent 先执行 `inspect_case.py` 读取 `output_contract` 并自动判定 Track 1（SVG 向量统一）、Track 2（栅格/生图模型）或 Hybrid；
-2. Track 1 执行 `unify_series.py` → `render_previews.py` → 写入 `result.json` → `verify_series.py` 自检通过；
-3. 当同一系列后续新增或替换单张图稿时，只需对新图调用 `unify_series.py --reuse-config <style_config.json> --assets-map <asset_map.json>`，再对整套图运行 `verify_series.py`，即可自动沿用原有对象画法、配色、字体与素材映射。
+### 文件分工与关键机制
+- `SKILL.md`：Skill 主入口，含规范 YAML frontmatter、路径解析、硬性不变量、基于 `environment/resources.yaml` 的双轨路由，以及“勘察 → 统一 → 渲染并排拼图目检 → 按 `output_contract` 写 `result.json` → 自动质检修复”5 阶段流程。
+- `scripts/svg_utils.py`（共享纯标准库底层模块）：
+  - 完整 **148 色 W3C CSS3/SVG 标准命名色表** + `#rgb`/`#rrggbb` + `rgb()`/`rgba()` + `hsl()`/`hsla()` 解析；
+  - 完整 **2D 仿射变换矩阵栈**（`matrix`/`translate`/`scale`/`rotate`/`skewX`/`skewY`）；
+  - 精确 `<path>` 命令几何解析与包围盒计算，区分**闭合填充 `<path>` 阶段节点**与开放连线箭头；
+  - **按 CSS 特异性顺序内联解析 `<style>`**：在修改任何节点前将所有元素继承的 CSS 计算样式落盘到内联 `style`，保证未指定的装饰图形保留原色而不会变黑；
+  - **语义元素分级分类器**：准确区分画布背景、大分组容器/泳道框（浅底细框、不遮子图、不计入阶段节点、不挂阶段图标）、未标记手绘占位图标子组、小装饰元素、阶段节点与连线；
+  - **规范化阶段键与双语别名索引**：自动剥离 `Step 1:` / `3.` / `步骤1：` 等序号前缀并拆解中英双语标签，保证跨图乱序或带编号的同一阶段锁定相同颜色与图标；
+  - **中英文感知文本宽度与多行 `<tspan>` 包围盒估算**，防止中文宽标签与图标碰撞。
+- `scripts/inspect_case.py`：阶段 1 勘察工具，分离系列图与素材图标，报告闭合 `<path>` 节点、分组容器、占位图标、样式、术语、`output_contract`、`environment/resources.yaml` 与可用渲染器。
+- `scripts/unify_series.py`：Track 1 向量统一与素材复用引擎：
+  - 单遍最长匹配跨 `<tspan>` 术语替换（受保护术语与替换项联合匹配，避免局部误改，写回 SVG 时不破坏 `<text>`/`<tspan>` 内部空白）；
+  - 图标嵌入 `<defs>` 时自动为内部 `id` 加前缀并重写 `url(#...)`/`href="#..."`，消除跨图标 ID 冲突；
+  - 区分 `per_node`（单节点数）与 `per_figure`（整图总配额跨匹配节点分配）双模式素材计数；
+  - 支持 `--replace-existing-icons` 清理匹配阶段组内旧占位图标，支持 `--reuse-config` 零漂移增量新增/替换图稿（已锁定 `stage_styles` 保持不可变）。
+- `scripts/render_previews.py`：按 `cairosvg` → `rsvg-convert` → `resvg` → `inkscape` → ImageMagick → 升级版 `Pillow` 兜底（支持 148 CSS3 色、2D 矩阵、`<style>`、闭合 `<path>`、多行 `<tspan>` 及中文字体自动探测）渲染 PNG，校验 PNG 文件头/CRC/zlib 完整性，并支持 `--contact-sheet` 生成并排对比拼图供目视审查。
+- `scripts/build_gen_spec.py`：Track 2 栅格/生图模型规格编译器，输出锁定风格圣经、素材锚点数量与术语锁的 `gen_spec.json`。
+- `scripts/verify_series.py`：独立自动质检器，核验 XML/ID 唯一性/引用完整性、横纵方向与节点/文本数保留、跨图字体/描边/规范阶段色一致、双模式精确素材计数、图标重叠/越界与压字预警、术语保护、PNG CRC/zlib/非空白检查及 `result.json` 对 `output_contract` 的逐字段校验。
+- `references/`（3 份规则手册）与 `templates/`（3 份 JSON Schema 与结果模板）。
 
 ---
 
 ## 好效果
 
-### 已完成的本地实际验证（基于公开输入清单结构与自建综合测试集）
-针对公开数据集 `paper2arm-task-challenge-c6011c12-86d907f2@1` 披露的 `01-01` 至 `01-04` 四组输入文件清单结构，并补充增量复用、中文扁平 DOM 与 Track 2 生图规格编译测试，在本地（Python 3.12.13 纯标准库环境，以及 `uv run --with pillow` PNG 预览渲染环境）实际运行了全部 **8 项端到端验证**：
+### 已完成的本地实际验证（基于公开清单结构 + 对抗反例集 + 渲染目检）
+针对公开数据集 `paper2arm-task-challenge-c6011c12-86d907f2@1` 的 `01-01` 至 `01-04` 清单结构及新增的 3 组高难对抗反例，在本地 Python 3.12.13（纯标准库 + `uv run --with pillow --with jsonschema` 渲染与 Schema 校验环境）实际跑通全部 **11 项端到端验证**，并逐张打开并排渲染拼图完成目视检查：
 
-1. **样例 `01-01`（2 张异构风格 SVG + 嵌套 `style.json`）**：输入包含横向 `series_a.svg`（混用 Times New Roman / Georgia / Courier New 与 `<style>` 覆写）和纵向 `series_b.svg`（无背景 `<rect>`、含内联 `style` 覆写）。统一后两图版式方向（横/纵）与节点数 100% 保留，字体全部收敛为 `DejaVu Sans`，描边统一为 `#2B5B84` / `1.8px`，同名阶段跨图配色完全一致，`verify_series.py`（含 `--require-png` 与 `output_contract` 校验）0 错误通过。
-2. **样例 `01-02`（3 张系列 SVG + 扁平 `style.json` + 深色对比度测试）**：主色设为深蓝 `#1E3A5F`、字体 `Arial`，验证三图跨图一致、扁平字段自动解析，且深色节点文字自动切换为 `#FFFFFF` 保障可读性；`verify_series.py` 0 错误通过。
-3. **样例 `01-03`（素材复用 + 精确数量控制）**：加载 `assets_map.json` 与 `sample_tube.svg`（要求 `count: 2`）、`incubator.svg`（`count: 1`）、`plate_reader.svg`（`count: 1`）。`inspect_case.py` 准确分离 2 张系列图与 3 个素材图标；`unify_series.py` 统一素材配色并注入两张图稿，实测每张图均准确生成 `sample_tube=2, incubator=1, plate_reader=1` 且零文本重叠；通过 `render_previews.py` 渲染 PNG 并人工检视确认图标清晰、布局整洁、`verify_series.py` 0 错误通过。
-4. **样例 `01-04`（科学术语归一化与保护）**：通过 `terms.csv` 将 `series_b.svg` 中 3 处非标准别名（`Sample Preparation`、`Incub.`、`ELISA Reader`）精准替换为标准术语，同时完整保留 `PBS buffer`、`pH 7.4`、`37 °C`、`OD450` 等受保护术语，并使归一化后的阶段自动对齐 `series_a.svg` 同色规则；`verify_series.py` 0 错误通过。
-5. **样例 `01-05`（增量新增图稿配置复用）**：直接复用 `01-03` 导出的 `style_config.json` 与 `asset_map.json` 处理新增图稿 `series_c.svg`（含复用阶段 `Sample Prep`、`Plate Reader` 及新阶段 `Data QC`，且含独立 `<polygon>` 箭头）。实测新图自动继承原有颜色与精确素材数量（`sample_tube=2, plate_reader=1`），`asset_map.json` 保留旧图 `figure_instances` 记录，三图联合 `verify_series.py` 0 错误通过。
-6. **样例 `01-06`（Track 2 栅格/生图规格编译）**：验证 `build_gen_spec.py` 将 `style.json`、`assets_map.json`、`terms.csv` 与图稿描述编译为含完整 Style Bible、素材数量锁定、术语锁定与负面提示词的 `gen_spec.json`。
-7. **边界测试 `edge-zh`（中文标签 + 扁平无 `<g>` SVG + 列表型 `assets_map.json`）**：验证中文别名先归一化为标准术语（`样品预处理` → `样本前处理`）再命中列表型素材映射并成功注入，无 `<g>` 分组包裹的扁平 SVG 仍能准确关联节点与文本。
-8. **负向测试 `negative-qa`**：人为向输出 SVG 注入错误字体与失效 `<use>` 引用，`verify_series.py` 准确捕获全部 3 项错误并返回退出码 `1`。
+1. **基线回归 8 项全部 0 错误通过**：
+   - `01-01`（2 图横竖异构 + 嵌套 `style.json`）、`01-02`（3 图 + 扁平 `style.json` + 深底 `#1E3A5F` 自动白字对比度）、`01-03`（`sample_tube×2` / `incubator×1` / `plate_reader×1` 精确数量与素材分离）、`01-04`（`terms.csv` 别名替换 + 受保护术语保留）、`01-05`（复用配置增量加入 `series_c.svg` 并保留旧图记录）、`01-06`（Track 2 `build_gen_spec.py` 编译）、`edge-zh`（中文扁平 DOM + 列表 `assets_map.json`）、`negative-qa`（注入 4 项故障全部准确拦截）。
+2. **对抗反例 `ADV-01`（闭合 `<path>` + 大分组框 + CSS3 命名色 + 局部 `<style>` 装饰图形 + `translate`/`scale` 乱序重排）**：
+   - 旧 73.50 分基线版失败 19 项（9 个 CSS3 命名色未解析、闭合 `<path>` 节点漏检漏素材、大分组容器被刷实色且计为节点、装饰圆/带被误改、多图标 `id="g1"` 冲突）；
+   - 新版 **0 错误 0 警告通过**，JSON Schema 校验通过，并排渲染图目检确认：`Wet-Lab Preparation Zone` 容器呈浅灰细框不遮子图，右上角 `cornflowerblue` 装饰徽标保留原色未变黑，闭合 `<path>` 与 `<rect>` 跨图同色且图标精确。
+3. **对抗反例 `ADV-02`（带序号前缀 + 跨 `<tspan>` 中英双语标签 + 受保护术语 + 无 `class="icon"` 手绘占位图标 + 单节点 vs 整图配额计数）**：
+   - 旧基线版失败 7 项（跨 `<tspan>` 术语替换失效、旧手绘占位图标未删且被计为 2 个多余节点、带序号阶段与不带序号阶段配色错位、整图配额 2 支试管被误刷成 4 支）；
+   - 新版 **0 错误 0 警告通过**，并排渲染图目检确认：`Step 1: 样品`+`预处理` 跨 `<tspan>` 精准替换为 `Step 1: 样本前处理`，`PBS 缓冲液` 与 `pH 7.4` 原样保留，旧手绘占位图彻底清理无双图标，逆序图 B 两个 `样本前处理` 节点按 `count_scope="per_figure"` 各分得 1 支（整图共 2 支），中文字体清晰无压字。
+4. **对抗反例 `ADV-03`（复用 `ADV-01` 输出配置增量加入含闭合 `<path>` 与带编号阶段 `Step 1: Sample Prep` 的 `series_c.svg`）**：
+   - 旧基线版失败 3 项；新版 **0 错误 0 警告通过**，旧 `stage_styles` 逐字节无漂移，新增图闭合 `<path>` 自动继承 `#F0F8FF` 与 `sample_tube×2`，新阶段 `Data QC` 自动分配未用色 `#E6E6FA`，三图联合 `verify_series.py` 0 错误通过。
 
-### 已知限制与失败边界
-- 本次未在本地调用真实远程生图大模型 API，仅验证了 Track 2 规格编译脚本（`build_gen_spec.py`）的输出结构；实际生图效果仍受评测容器 `environment/resources.yaml` 所提供生图模型本身的指令遵循与文字清晰度上限影响（已在协议中配置文字模糊时的混合矢量叠字兜底策略）。
-- 本地测试环境未安装 `cairosvg` / `rsvg-convert`，本地 PNG 预览测试实际使用的是 `render_previews.py` 的 `pillow-fallback` 渲染路径；该兜底路径对常见科研流程图元素（圆角矩形、圆/椭圆、折线、箭头、`M/L/H/V/C/Q/A/Z` 路径、`<use>` 缩放平移及文本）表现良好，但不支持复杂 SVG `<filter>` 滤镜或任意仿射 `matrix(...)` 变换。在安装了 `cairosvg`、`rsvg-convert`、`resvg` 或 `inkscape` 的 Linux 评测环境中，脚本会自动优先调用原生高保真渲染器。
-- 若输入 SVG 中某阶段节点既无可读文本标签也无 `id`/`data-stage` 语义标识，自动素材匹配可能发出警告，需要 Agent 按 `SKILL.md` 阶段 5 流程检查 DOM 后补充映射键或手工指定放置。
+### 已知限制与未验证边界
+- 本地环境未接入真实远程生图大模型 API，Track 2 仅验证了 `build_gen_spec.py` 规格编译与结构校验；实际生图质量取决于评测容器 `environment/resources.yaml` 提供的具体生图模型能力。
+- 本地 Windows 环境未安装 `cairosvg` / `rsvg-convert` / `resvg`，本地 PNG 预览与拼图实测走的是 `render_previews.py` 的升级版 `pillow-fallback` 路径；该兜底路径不支持复杂 SVG `<filter>` 滤镜或虚线描边渲染（SVG 源码中 `stroke-dasharray` 完整保留），在装有原生 SVG 渲染器的 Linux 评测环境中会自动优先切换原生后端。
+- 若输入 SVG 的阶段节点既无文本标签也无任何 `id`/`data-stage` 语义属性，自动素材映射会输出告警，需 Agent 检查 DOM 并在工作区补充显式别名映射后重跑。

@@ -1,15 +1,15 @@
 ---
 name: scientific-figure-series-unifier
-description: Unify visual style (object drawing, icons, palette, stroke widths, arrows, typography, and terminology) and reuse assets across a series of related scientific figures while preserving scientific content, layout orientation, and node counts. Supports both deterministic editable SVG unification with PNG previews and anchored image-generation workflows, plus reusable style and asset-mapping configs for newly added or replaced figures.
+description: Unify visual style (object drawing, icons, palette, stroke widths, arrows, typography, and terminology) and reuse assets across a series of related scientific figures while preserving scientific content, layout orientation, and node counts. Supports deterministic editable SVG unification (including closed <path> nodes, grouping containers, CSS3 named colors, <style> cascade preservation, numbered/bilingual cross-<tspan> stages, per-node and per-figure asset quotas, and reusable configs for newly added or replaced figures) plus anchored image-generation workflows and side-by-side PNG visual verification.
 ---
 
 # Scientific Figure Series Asset Reuse & Style Unification
 
-Use this skill whenever asked to unify the visual style of a multi-figure scientific illustration series, enforce reusable object/icon asset mappings across figures, standardize scientific terminology across panels, or add/replace a figure in an existing series while preserving confirmed visual rules.
+Use this skill to unify visual style across a series of scientific figures, embed reusable icon assets with exact required counts, normalize scientific terminology while protecting locked terms, and reuse confirmed rules when adding or replacing figures.
 
 ## Path & Runtime Conventions
 
-Resolve `SKILL_DIR` first (check `/skills/weekly-skill`, then `/app/submission`, or the directory containing this `SKILL.md`):
+Resolve `SKILL_DIR` in every new shell session:
 
 ```bash
 if [ -d /skills/weekly-skill/scripts ]; then
@@ -19,23 +19,23 @@ elif [ -d /app/submission/scripts ]; then
 else
   SKILL_DIR="$(cd "$(dirname "$0")" && pwd)"
 fi
+mkdir -p /app/work /app/output
 ```
 
 Standard runtime paths:
-- Case inputs: `/input/case.json`, `/input/task.md` (or `./task.md`), and files under `/input/`
-- Environment capabilities: `environment/resources.yaml` (or `/environment/resources.yaml`)
-- Working directory: `/app/work`
-- Required deliverables directory: `/app/output`
-- Contract metadata output: `/app/output/result.json`
+- Inputs: `/input/case.json`, `/input/task.md` (or `./task.md`), and figure/style/asset/terms files under `/input/`
+- Environment resources: `environment/resources.yaml` (or `/environment/resources.yaml`)
+- Working scratch directory: `/app/work` (keep intermediate reports and comparison sheets here)
+- Deliverables directory: `/app/output` (only final requested deliverables + `/app/output/result.json`)
 
-## Hard Invariants (Check Before Every Action)
+## Hard Invariants
 
-1. **Deliver real generated files, never suggestions only**: Produce the actual unified figures (editable `.svg` and `.png` previews where required), reusable style and asset-mapping configs, and `/app/output/result.json`.
-2. **Preserve scientific content strictly**: Keep original scientific meaning, labels, layout orientation (`landscape`/`portrait` and horizontal/vertical flow), and exact node/stage counts. Only modify text when explicitly authorized by `terms.csv` or `task.md`.
-3. **Honor specified objects, assets, and counts**: Every object/stage mapped in `assets_map.json` or `task.md` must embed the exact specified asset with the exact required count and zero text-icon overlap.
-4. **Enforce cross-figure consistency and reusability**: Recurring stages/objects across all figures in the series must share identical colors, strokes, corner radii, typography, arrows, and icons. Export machine-readable reusable configs (`style_config.json`, `asset_map.json`) that produce identical styling when re-applied to added or replaced figures.
-5. **Follow `output_contract` verbatim**: Read `/input/case.json` before choosing filenames or `result.json` keys.
-6. **Be strictly truthful**: Never fabricate scientific data, verification checks, or tool outputs. Record the exact renderer or model backend actually used.
+1. **Deliver real generated files, never suggestions only**: Produce actual unified figures (editable `.svg` and `.png` previews where required), reusable `style_config.json` & `asset_map.json`, and `/app/output/result.json`.
+2. **Preserve scientific content strictly**: Keep original scientific meaning, labels, numeric values/units, layout orientation (`landscape`/`portrait` and flow direction), connectors, and exact stage node counts. Only modify text when explicitly authorized by `terms.csv` or `task.md`.
+3. **Never distort non-node geometry**: Grouping/swimlane container boxes are styled subtly without obscuring child nodes and are NOT counted as stage nodes. Unspecified decorative CSS elements retain their original colors and never turn black. Closed filled `<path>` nodes are unified alongside `rect`/`circle`/`ellipse`/`polygon`.
+4. **Honor exact asset objects and counts**: Match every mandated object/stage in `assets_map.json` or `task.md` (explicitly distinguishing **per-node** count vs **per-figure total** quota). Remove rough placeholder icons when replacing them so icons never double up or overlap labels.
+5. **Lock cross-figure stage identity & reusability**: Same scientific stage across figures (even if reordered, numbered like `Step 1:`, or bilingual CN/EN across `<tspan>`s) receives identical fill, stroke, typography, and icon. Export reusable configs that apply identically via `--reuse-config` to added or replaced figures.
+6. **Inspect visually & obey `output_contract` verbatim**: Render previews + a side-by-side comparison sheet, inspect them before finalizing, map `/app/output/result.json` strictly from `/input/case.json`'s `output_contract`, and report actual tools/renderers/limitations truthfully.
 
 ---
 
@@ -43,45 +43,44 @@ Standard runtime paths:
 
 ### Phase 1: Inspect Case, Inputs, Contract & Environment
 
-Run `inspect_case.py` first to map the entire case in one command:
+Run `inspect_case.py` first:
 
 ```bash
-python3 "$SKILL_DIR/scripts/inspect_case.py" \
+python3 -B "$SKILL_DIR/scripts/inspect_case.py" \
   --input-dir /input \
   --output-dir /app/output \
   --work-dir /app/work \
   --out /app/work/case_inventory.json
 ```
 
-Immediately read:
-1. `/input/case.json` (especially `case_id` and `output_contract`) and `task.md`.
-2. The raw contents of any discovered `style.json`, `assets_map.json`, and `terms.csv`.
-3. `environment/resources.yaml` (if present) to check available PNG renderers or image-generation models.
-4. Any prior reusable configs in `/app/output` or `/app/work` (for incremental add/replace figure tasks).
+Read immediately:
+1. `/input/case.json` (`case_id` and `output_contract` — exact filenames, paths, required fields, types) and `task.md`.
+2. Raw contents of discovered `style.json`, `assets_map.json`, and `terms.csv`.
+   - For `assets_map.json`: verify whether each rule specifies a **per-node** count (`count_scope: "per_node"`, default) or a **whole-figure total** quota (`count_scope: "per_figure"` / `total_count`). If the raw JSON uses an unusual key structure, normalize a working copy in `/app/work/assets_map_norm.json` without editing `/input`.
+3. `environment/resources.yaml` (if present): check whether an image-generation model/API is actually provided, and check available PNG renderers.
+4. Any prior reusable configs in `/app/output` or `/app/work` (for incremental add/replace figure turns).
 
 ### Track Routing Decision
 
-Choose the execution track based on the inspected inputs and `output_contract`:
-
-- **Track 1 — Vector SVG Unification (Primary)**: Use whenever input figures are `.svg` (e.g., `series_a.svg`, `series_b.svg`, `series_c.svg`) or `output_contract` requires editable `.svg` outputs (with optional `.png` previews). Go to **Phase 2A**.
-- **Track 2 — Image-Generation Model / Raster Unification**: Use when input figures are raster images (`.png`/`.jpg`/`.webp`) or `task.md`/`case.json` explicitly asks to call an image-generation model declared in `environment/resources.yaml`. Read `references/image-gen-consistency.md` and go to **Phase 2B**.
-- **Track 3 — Hybrid**: If raster assets/illustrations must be generated and then composed into editable SVG panels, run Track 2 for the raster assets first, then Track 1 for unified layout, vector labels, and final QA.
+- **Track 1 — Vector SVG Unification (Primary)**: Input figures are `.svg` (e.g., `series_a.svg`, `series_b.svg`, `series_c.svg`) or `output_contract` requires editable `.svg` outputs. Proceed to **Phase 2A**.
+- **Track 2 — Image-Generation Model / Raster Unification**: Input figures are raster (`.png`/`.jpg`/`.webp`) or `task.md` explicitly requires calling an image-generation model available in `environment/resources.yaml`. Read `references/image-gen-consistency.md` and proceed to **Phase 2B**. Never record prompt compilation or SVG-to-PNG rendering as an image-generation model call; if no image-gen model exists in `environment/resources.yaml`, state the limitation honestly.
+- **Track 3 — Hybrid**: Generate text-free raster illustrations via Track 2, then compose into editable SVG layout and verify via Track 1.
 
 ---
 
 ### Phase 2A (Track 1): Deterministic SVG Series Unification & Asset Reuse
 
-Read `references/svg-unification-rules.md` if the input SVGs have complex nested CSS, placeholder icons, or custom `assets_map.json` layouts.
+Read `references/svg-unification-rules.md` for details on CSS3 color parsing, closed `<path>` nodes, container frames, CJK spacing, and incremental reuse.
 
-Before running `unify_series.py`, verify from `case_inventory.json`:
-- Which `.svg` files are **series figures** (`--series`) vs. **reusable icon assets** (referenced by `assets_map.json`).
-- Whether `series_*.svg` already contain rough placeholder icons inside stage groups (if so, add `--replace-existing-icons`).
-- Whether exact output filenames/subdirs are dictated by `output_contract` (match them with `--out-dir`, `--style-out`, `--asset-map-out`, `--filename-prefix`, `--filename-suffix`).
+Confirm from `/app/work/case_inventory.json`:
+- Which `.svg` files are **series figures** (`--series`) vs. **reusable icon assets** (never pass icons into `--series`).
+- Whether `placeholder_icon_groups > 0` in the series SVGs (if so, add `--replace-existing-icons`).
+- Whether `output_contract` requires specific output paths/filenames (`--out-dir`, `--style-out`, `--asset-map-out`, `--filename-prefix`, `--filename-suffix`).
 
 Run the unification engine:
 
 ```bash
-python3 "$SKILL_DIR/scripts/unify_series.py" \
+python3 -B "$SKILL_DIR/scripts/unify_series.py" \
   --case-id "<CASE_ID>" \
   --series /input/inputs/series/series_a.svg /input/inputs/series/series_b.svg \
   --style /input/inputs/series/style.json \
@@ -94,13 +93,12 @@ python3 "$SKILL_DIR/scripts/unify_series.py" \
   --report-out /app/work/unify_report.json
 ```
 
-Omit `--assets-map` / `--terms` when the case does not provide them.
+Omit `--assets-map` or `--terms` when the case does not provide them.
 
 **For incremental add/replace figure tasks (reusing confirmed rules)**:
-Pass `--reuse-config <confirmed_style_config.json>` and `--assets-map <confirmed_asset_map.json>` so the newly added or replaced figure inherits the exact confirmed `stage_styles`, palette, typography, connectors, and asset bindings:
 
 ```bash
-python3 "$SKILL_DIR/scripts/unify_series.py" \
+python3 -B "$SKILL_DIR/scripts/unify_series.py" \
   --case-id "<CASE_ID>" \
   --series /input/inputs/series/series_c.svg \
   --reuse-config /app/output/style_config.json \
@@ -112,64 +110,58 @@ python3 "$SKILL_DIR/scripts/unify_series.py" \
   --report-out /app/work/unify_report_incremental.json
 ```
 
-Inspect `/app/work/unify_report.json` carefully:
-- Check `warnings`: if any stage in `assets_map.json` failed to match a node automatically (e.g., because the SVG used an abbreviated label or `id`), inspect the SVG DOM and align the stage mapping key or adjust the node placement directly so 100% of required assets and counts are placed cleanly.
-- Check `term_changes`: confirm every text change matches `terms.csv` and no protected scientific term was altered.
+Inspect `/app/work/unify_report.json`:
+- Verify `node_count`, `container_count`, `placed_assets`, `removed_placeholders`, `term_changes`, and `warnings`.
+- If any mandated stage failed to match automatically (e.g., due to a custom abbreviation), supply an explicit alias in `/app/work/assets_map_norm.json` and re-run — never lower required counts to pass QA.
 
-### Phase 3A (Track 1): Render PNG Previews
+### Phase 3A (Track 1): Render PNG Previews & Side-by-Side Visual Inspection
 
-Whenever `output_contract` or `task.md` requires PNG previews (or to visually verify layout, contrast, and icon placement):
+Render PNG previews (to `/app/output` if required by `output_contract`, or `/app/work/previews` for QA only) AND build a side-by-side comparison sheet:
 
 ```bash
-python3 "$SKILL_DIR/scripts/render_previews.py" \
+python3 -B "$SKILL_DIR/scripts/render_previews.py" \
   --svg-dir /app/output \
   --out-dir /app/output \
   --style-config /app/output/style_config.json \
   --scale 2.0 \
+  --contact-sheet /app/work/series_comparison_sheet.png \
   --report-out /app/work/render_report.json
 ```
 
-`render_previews.py` automatically selects the highest-fidelity installed renderer (`cairosvg` → `rsvg-convert` → `resvg` → `inkscape` → `magick`/`convert` → `pillow-fallback`) and validates every PNG header (`width`, `height`, non-zero bytes).
+**Mandatory Visual Check**:
+Open `/app/work/series_comparison_sheet.png` (and individual PNGs if needed) and verify visually:
+- Same stages across all figures have identical fill color, stroke, font, and icon.
+- Original orientation (landscape/portrait), flow direction, arrows, and labels are intact.
+- Zero icon-text overlap, zero double icons, zero clipped labels, containers do not cover child nodes, and decorative elements did not turn black.
+- If any layout issue appears, adjust `--icon-placement` (`top`/`left`/`right`/`above`) or refine the specific SVG, then re-render and re-inspect.
 
 ---
 
 ### Phase 2B (Track 2): Image-Generation Model / Raster Workflow
 
 Follow `references/image-gen-consistency.md`:
-1. Compile a locked style bible and asset-anchor prompt spec:
-   ```bash
-   python3 "$SKILL_DIR/scripts/build_gen_spec.py" \
-     --case-id "<CASE_ID>" \
-     --raster-inputs /input/inputs/series/fig_a.png /input/inputs/series/fig_b.png \
-     --style /input/inputs/series/style.json \
-     --assets-map /input/inputs/series/assets_map.json \
-     --terms /input/inputs/series/terms.csv \
-     --out-dir /app/output \
-     --spec-out /app/output/gen_spec.json
-   ```
-2. Invoke the image-generation tool/API declared in `environment/resources.yaml`:
-   - Generate the anchor figure first with locked palette, asset references, layout orientation, and fixed seed (if supported).
-   - Pass the confirmed anchor figure + asset references + shared `style_clause` and `negative_prompt` for every subsequent, added, or replaced figure.
-3. Verify each generated raster image for aspect ratio, node/object counts, palette match, and verbatim scientific spelling. If raster text is blurred or misspelled, re-render with clean label zones and overlay crisp vector text programmatically.
-4. Export both `style_config.json`, `asset_map.json`, and `gen_spec.json` to `/app/output`.
+1. Compile `gen_spec.json` via `scripts/build_gen_spec.py` locking palette, asset references, exact counts, orientation, node counts, and protected terminology.
+2. Call the actual image-generation tool/API declared in `environment/resources.yaml`: generate Figure 1 (anchor) first, inspect it, then pass Figure 1 + asset references + identical `style_clause`/`negative_prompt` for subsequent, added, or replaced figures.
+3. If raster labels are blurred or misspelled, regenerate with clean label zones and overlay exact vector typography.
+4. Save actual generated image files plus `style_config.json`, `asset_map.json`, and `gen_spec.json` in `/app/output`.
 
 ---
 
 ### Phase 4: Build `/app/output/result.json`
 
-Read `references/output-contract-checklist.md` and `templates/result.template.json`.
-1. Map every mandatory field specified in `/input/case.json`'s `output_contract` verbatim.
-2. Include `case_id`, all actually produced SVG/PNG file paths, reusable config paths (`style_config.json`, `asset_map.json`, and `gen_spec.json` if Track 2), terminology summary, verification status, renderer/model backend actually used, and any real limitations or warnings.
-3. Ensure every file path referenced in `/app/output/result.json` exists on disk.
+Read `references/output-contract-checklist.md` and `templates/result.template.json`:
+1. Populate `case_id` and EVERY required field from `/input/case.json`'s `output_contract` using the exact required key names, path format (relative vs absolute), and types. Never guess unknown contract keys.
+2. Ensure every file referenced in `/app/output/result.json` exists on disk under `/app/output` and is non-empty.
+3. Record the actual renderer/model backend used and any genuine limitations truthfully.
 
 ---
 
-### Phase 5: Automated QA, Visual Verification & Repair Loop
+### Phase 5: Automated QA & Repair Loop
 
-Run `verify_series.py` across ALL figures in the series (including both original and newly added/replaced figures):
+Run `verify_series.py` across **all** figures in the series (original + added/replaced):
 
 ```bash
-python3 "$SKILL_DIR/scripts/verify_series.py" \
+python3 -B "$SKILL_DIR/scripts/verify_series.py" \
   --input-svgs /input/inputs/series/series_a.svg /input/inputs/series/series_b.svg \
   --output-svgs /app/output/series_a.svg /app/output/series_b.svg \
   --style-config /app/output/style_config.json \
@@ -183,31 +175,19 @@ python3 "$SKILL_DIR/scripts/verify_series.py" \
   --report-out /app/work/verify_report.json
 ```
 
-(Omit `--asset-map`, `--terms`, or `--require-png` only when not applicable to the case.)
+(Omit `--asset-map`, `--terms`, or `--require-png` only when not applicable to the case; use `--png-files` if PNG filenames differ from SVG stems.)
 
-If `verify_series.py` returns non-zero (`passed: false`):
-- Read `errors` and `warnings` in `/app/work/verify_report.json`.
-- Fix the root cause (e.g., update stage mapping key, adjust icon placement with `--icon-placement`, fix output filenames or missing `output_contract` keys in `result.json`, or resolve SVG font/color overrides).
-- Re-render previews if SVGs changed and re-run `verify_series.py` until `passed: true` (`exit 0`).
+If `verify_series.py` exits non-zero (`passed: false`): read `errors` and `warnings` in `/app/work/verify_report.json`, fix the root cause, re-render previews if SVGs changed, and re-verify until `passed: true` (`exit 0`).
 
 ---
 
 ## Script & Resource Index
 
-- [scripts/inspect_case.py](scripts/inspect_case.py) — Phase 1 case, input SVG/asset/style/terms, contract, and tool discovery.
-- [scripts/unify_series.py](scripts/unify_series.py) — Track 1 deterministic SVG unification, `<defs>`/`<use>` asset injection, `terms.csv` normalization/protection, and reusable config export/reuse.
-- [scripts/render_previews.py](scripts/render_previews.py) — Multi-backend SVG-to-PNG preview renderer with PNG header validation.
-- [scripts/build_gen_spec.py](scripts/build_gen_spec.py) — Track 2 style bible and asset-anchor prompt compiler for raster/image-generation workflows.
-- [scripts/verify_series.py](scripts/verify_series.py) — End-to-end automated QA for cross-figure consistency, content/orientation/node-count preservation, asset counts, terminology, PNG integrity, and `output_contract`.
-- [references/svg-unification-rules.md](references/svg-unification-rules.md) — Styling hierarchy, WCAG contrast, asset placement, and incremental reuse rules.
-- [references/image-gen-consistency.md](references/image-gen-consistency.md) — Track 2 anchored image-generation consistency protocol.
-- [references/output-contract-checklist.md](references/output-contract-checklist.md) — Contract compliance and truthfulness checklist.
-- [templates/reusable_style_config.schema.json](templates/reusable_style_config.schema.json) — Schema for reusable `style_config.json`.
-- [templates/asset_stage_map.schema.json](templates/asset_stage_map.schema.json) — Schema for reusable `asset_map.json`.
-- [templates/result.template.json](templates/result.template.json) — Baseline `result.json` structure (always adapted to `output_contract`).
-
-## Explicit Boundaries & Limitations
-
-- Does not invent or alter scientific findings, data values, or experimental workflows; only unifies visual encoding, embeds mandated assets, and applies authorized terminology rules.
-- In Track 1, deterministic SVG manipulation preserves 100% editability and exact node/text counts, whereas in Track 2 raster image generation depends on the model capabilities configured in `environment/resources.yaml` (requiring hybrid vector text overlay if a raster model distorts dense scientific labels).
-- Complex custom SVG `<filter>` effects, arbitrary nested matrix transforms (`matrix(...)`), or curved Bézier `<path>` outlines in the optional `pillow-fallback` PNG renderer are rendered with simplified geometry compared to native `cairosvg`/`rsvg-convert`/`resvg`/`inkscape`; always prefer a native SVG renderer when installed and report the actual backend used.
+- `scripts/svg_utils.py` — Shared pure-stdlib 148 CSS3 color parser, 2D affine matrix stack, `<path>` geometry/bbox parser, CSS `<style>` cascade resolver, CJK text width estimator, and element classifier.
+- `scripts/inspect_case.py` — Phase 1 case, input SVG/asset/style/terms, `output_contract`, `resources.yaml`, and tool discovery.
+- `scripts/unify_series.py` — Track 1 deterministic SVG unification, `<defs>`/`<use>` asset injection (`per_node` & `per_figure`), cross-`<tspan>` `terms.csv` normalization/protection, and reusable config export/reuse.
+- `scripts/render_previews.py` — Multi-backend SVG-to-PNG preview renderer, PNG CRC/zlib validator, and side-by-side comparison contact sheet generator.
+- `scripts/build_gen_spec.py` — Track 2 style bible and asset-anchor prompt compiler for raster/image-generation workflows.
+- `scripts/verify_series.py` — Independent QA verifying cross-figure consistency, orientation/node/text preservation, exact asset counts, DOM ID integrity, PNG validity, and `output_contract`.
+- `references/` — Detailed rules for SVG unification, image-gen consistency, and `output_contract` compliance.
+- `templates/` — JSON Schemas for `style_config.json`, `asset_map.json`, and baseline `result.json`.

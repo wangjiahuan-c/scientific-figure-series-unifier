@@ -2,20 +2,20 @@
 """Phase 1 inspection tool for scientific figure series unification tasks.
 
 Inspects /input/case.json, task.md, environment/resources.yaml, SVG series
-figures, reusable SVG/raster assets, style.json, assets_map.json, terms.csv,
-prior reusable configs (for multi-turn or incremental runs), and available
-rendering/image-generation backends.
+figures (including closed <path> nodes, grouping containers, CSS <style>,
+and placeholder icon groups), reusable SVG/raster assets, style.json,
+assets_map.json, terms.csv, prior reusable configs, and available renderers.
 
-Uses only the Python standard library so it works reliably in minimal containers.
+Pure Python standard library implementation.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import importlib.util
 import json
-import os
 import re
 import shutil
 import sys
@@ -23,94 +23,20 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-SVG_NS = "http://www.w3.org/2000/svg"
-STYLE_PROP_RE = re.compile(r"([a-zA-Z-]+)\s*:\s*([^;]+)")
-NUM_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
-HEX_OR_COLOR_RE = re.compile(r"^(#[0-9a-fA-F]{3,8}|rgb\([^)]+\)|rgba\([^)]+\)|hsl\([^)]+\)|[a-zA-Z]+)$")
+from svg_utils import (
+    classify_svg_elements,
+    element_text,
+    get_effective_prop,
+    local_tag,
+    normalize_hex_color,
+    parse_inline_style,
+    parse_number,
+    parse_viewbox,
+    resolve_css_styles,
+)
+
 SVG_EXTS = {".svg"}
 RASTER_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
-
-
-def local_tag(tag: str) -> str:
-    if "}" in tag:
-        return tag.split("}", 1)[1]
-    return tag
-
-
-def parse_number(value: Optional[str]) -> Optional[float]:
-    if value is None:
-        return None
-    m = NUM_RE.search(str(value).strip())
-    if not m:
-        return None
-    try:
-        return float(m.group(0))
-    except ValueError:
-        return None
-
-
-def parse_inline_style(style_str: Optional[str]) -> Dict[str, str]:
-    if not style_str:
-        return {}
-    out: Dict[str, str] = {}
-    for k, v in STYLE_PROP_RE.findall(style_str):
-        out[k.strip().lower()] = v.strip()
-    return out
-
-
-def parse_viewbox(root: ET.Element) -> Tuple[float, float, float, float]:
-    vb = root.get("viewBox") or root.get("viewbox")
-    if vb:
-        nums = [float(x) for x in NUM_RE.findall(vb)]
-        if len(nums) == 4 and nums[2] > 0 and nums[3] > 0:
-            return nums[0], nums[1], nums[2], nums[3]
-    w = parse_number(root.get("width")) or 800.0
-    h = parse_number(root.get("height")) or 400.0
-    return 0.0, 0.0, w, h
-
-
-def element_text(elem: ET.Element) -> str:
-    parts = [t.strip() for t in elem.itertext() if t and t.strip()]
-    return " ".join(parts)
-
-
-def is_background_rect(elem: ET.Element, vb_w: float, vb_h: float) -> bool:
-    if local_tag(elem.tag) != "rect":
-        return False
-    cls = (elem.get("class") or "").lower()
-    eid = (elem.get("id") or "").lower()
-    if any(tok in cls or tok in eid for tok in ("background", "canvas-bg", "bg-rect", "backdrop")):
-        return True
-    w = parse_number(elem.get("width"))
-    h = parse_number(elem.get("height"))
-    if elem.get("width", "").strip() == "100%" and elem.get("height", "").strip() == "100%":
-        return True
-    if w is not None and h is not None and vb_w > 0 and vb_h > 0:
-        if w >= 0.85 * vb_w and h >= 0.85 * vb_h:
-            return True
-    return False
-
-
-def estimate_elem_center(elem: ET.Element) -> Optional[Tuple[float, float]]:
-    tag = local_tag(elem.tag)
-    if tag == "rect":
-        x = parse_number(elem.get("x")) or 0.0
-        y = parse_number(elem.get("y")) or 0.0
-        w = parse_number(elem.get("width")) or 0.0
-        h = parse_number(elem.get("height")) or 0.0
-        return (x + w / 2.0, y + h / 2.0)
-    if tag in ("circle", "ellipse"):
-        cx = parse_number(elem.get("cx"))
-        cy = parse_number(elem.get("cy"))
-        if cx is not None and cy is not None:
-            return (cx, cy)
-    if tag == "polygon":
-        pts = [float(v) for v in NUM_RE.findall(elem.get("points") or "")]
-        if len(pts) >= 4:
-            xs = pts[0::2]
-            ys = pts[1::2]
-            return (sum(xs) / len(xs), sum(ys) / len(ys))
-    return None
 
 
 def inspect_svg(path: Path) -> Dict[str, Any]:
@@ -134,71 +60,51 @@ def inspect_svg(path: Path) -> Dict[str, Any]:
     else:
         orientation = "portrait"
 
+    has_style_blocks = any(local_tag(el.tag) == "style" and (el.text or "").strip() for el in root.iter())
+    # Resolve CSS styles on a working copy so fill/stroke/font inspection sees real computed values
+    work_root = copy.deepcopy(root)
+    resolve_css_styles(work_root)
+    classified = classify_svg_elements(work_root, vw, vh)
+
     tag_counts: Dict[str, int] = {}
     fills: Set[str] = set()
     strokes: Set[str] = set()
     fonts: Set[str] = set()
     font_sizes: Set[str] = set()
     stroke_widths: Set[str] = set()
-    text_labels: List[Dict[str, Any]] = []
     defs_ids: List[str] = []
     use_hrefs: List[str] = []
-    node_centers: List[Tuple[float, float]] = []
-    non_bg_shapes = 0
-    bg_rects = 0
 
-    def walk(elem: ET.Element, in_defs: bool = False) -> None:
-        nonlocal non_bg_shapes, bg_rects
+    for elem in work_root.iter():
         tag = local_tag(elem.tag)
         tag_counts[tag] = tag_counts.get(tag, 0) + 1
-        now_defs = in_defs or tag in ("defs", "marker", "clipPath", "mask", "pattern")
-        if now_defs and elem.get("id"):
+        in_defs = elem in classified["defs_elements"]
+        if in_defs and elem.get("id"):
             defs_ids.append(elem.get("id", ""))
-
-        st = parse_inline_style(elem.get("style"))
-        for attr_name, target_set in (
-            ("fill", fills),
-            ("stroke", strokes),
-            ("font-family", fonts),
-            ("font-size", font_sizes),
-            ("stroke-width", stroke_widths),
-        ):
-            val = st.get(attr_name) or elem.get(attr_name)
-            if val is not None and val.strip():
-                target_set.add(val.strip())
-
         if tag == "use":
             href = elem.get("href") or elem.get("{http://www.w3.org/1999/xlink}href")
             if href:
                 use_hrefs.append(href)
+        if not in_defs:
+            for attr_name, target_set in (
+                ("fill", fills),
+                ("stroke", strokes),
+                ("font-family", fonts),
+                ("font-size", font_sizes),
+                ("stroke-width", stroke_widths),
+            ):
+                val = get_effective_prop(elem, attr_name)
+                if val is not None and val.strip():
+                    if attr_name in ("fill", "stroke"):
+                        nv = normalize_hex_color(val.strip()) or val.strip()
+                        target_set.add(nv)
+                    else:
+                        target_set.add(val.strip())
 
-        if not now_defs:
-            if tag == "rect" and is_background_rect(elem, vw, vh):
-                bg_rects += 1
-            elif tag in ("rect", "circle", "ellipse", "polygon"):
-                non_bg_shapes += 1
-                c = estimate_elem_center(elem)
-                if c:
-                    node_centers.append(c)
-            elif tag == "text":
-                txt = element_text(elem)
-                if txt:
-                    text_labels.append(
-                        {
-                            "text": txt,
-                            "id": elem.get("id"),
-                            "x": parse_number(elem.get("x")),
-                            "y": parse_number(elem.get("y")),
-                            "font_family": st.get("font-family") or elem.get("font-family"),
-                            "font_size": st.get("font-size") or elem.get("font-size"),
-                        }
-                    )
-
-        for child in elem:
-            walk(child, now_defs)
-
-    walk(root, False)
-
+    node_centers = [
+        (n["abs_bbox"][0] + n["abs_bbox"][2] / 2.0, n["abs_bbox"][1] + n["abs_bbox"][3] / 2.0)
+        for n in classified["node_shapes"]
+    ]
     flow_direction = orientation
     if len(node_centers) >= 2:
         xs = [c[0] for c in node_centers]
@@ -212,6 +118,19 @@ def inspect_svg(path: Path) -> Dict[str, Any]:
         else:
             flow_direction = "grid_or_balanced"
 
+    text_labels = [
+        {
+            "text": t["text"],
+            "id": t["elem"].get("id"),
+            "x": round(t["abs_x"], 2),
+            "y": round(t["abs_y"], 2),
+            "font_family": get_effective_prop(t["elem"], "font-family"),
+            "font_size": get_effective_prop(t["elem"], "font-size"),
+        }
+        for t in classified["texts"]
+        if t["text"]
+    ]
+
     info.update(
         {
             "valid_xml": True,
@@ -220,8 +139,14 @@ def inspect_svg(path: Path) -> Dict[str, Any]:
             "height": root.get("height"),
             "orientation": orientation,
             "flow_direction": flow_direction,
-            "background_rects": bg_rects,
-            "non_background_shape_nodes": non_bg_shapes,
+            "has_css_style_blocks": has_style_blocks,
+            "background_rects": len(classified["bg_rects"]),
+            "container_boxes": len(classified["containers"]),
+            "decorative_shapes": len(classified["decoratives"]),
+            "placeholder_icon_groups": len(classified["placeholder_groups"]),
+            "non_background_shape_nodes": len(classified["node_shapes"]),
+            "closed_path_nodes": sum(1 for n in classified["node_shapes"] if n["tag"] == "path"),
+            "connector_count": len(classified["connectors"]),
             "tag_counts": tag_counts,
             "text_count": len(text_labels),
             "text_labels": text_labels,
@@ -316,7 +241,7 @@ def classify_svgs(
 
 def load_json_safe(path: Path) -> Tuple[Optional[Any], Optional[str]]:
     try:
-        return json.loads(path.read_text(encoding="utf-8")), None
+        return json.loads(path.read_text(encoding="utf-8-sig")), None
     except Exception as exc:
         return None, str(exc)
 
@@ -347,7 +272,10 @@ def probe_tools() -> Dict[str, Any]:
 
     cli_bins = {}
     for cmd in ("rsvg-convert", "resvg", "inkscape", "chromium", "google-chrome", "magick", "convert", "gs"):
-        cli_bins[cmd] = shutil.which(cmd)
+        if cmd == "convert" and sys.platform == "win32":
+            cli_bins[cmd] = None
+        else:
+            cli_bins[cmd] = shutil.which(cmd)
 
     return {
         "python_version": sys.version.split()[0],
@@ -408,7 +336,7 @@ def main() -> int:
     svg_files = [p for p in all_files if p.suffix.lower() in SVG_EXTS]
     raster_files = [p for p in all_files if p.suffix.lower() in RASTER_EXTS]
     style_files = [p for p in all_files if "style" in p.name.lower() and p.suffix.lower() in (".json", ".yaml", ".yml")]
-    asset_map_files = [p for p in all_files if "asset" in p.name.lower() and p.suffix.lower() == ".json"]
+    asset_map_files = [p for p in all_files if ("asset" in p.name.lower() or "mapping" in p.name.lower()) and p.suffix.lower() == ".json"]
     terms_files = [p for p in all_files if ("term" in p.name.lower() or "glossar" in p.name.lower()) and p.suffix.lower() in (".csv", ".tsv", ".json")]
 
     asset_map_data: Dict[str, Any] = {}
@@ -445,7 +373,7 @@ def main() -> int:
     for search_dir in (output_dir, work_dir):
         if search_dir.is_dir():
             for p in sorted(search_dir.rglob("*.json")):
-                if any(k in p.name.lower() for k in ("style", "asset", "map", "config")):
+                if any(k in p.name.lower() for k in ("style", "asset", "map", "config", "theme")):
                     prior_configs.append(str(p))
 
     if series_svgs and not raster_files:
@@ -489,7 +417,6 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    # Print concise high-signal summary to stdout
     summary = {
         "case_id": report["case_id"],
         "recommended_track": report["recommended_track"],
@@ -501,6 +428,9 @@ def main() -> int:
                 "orientation": s.get("orientation"),
                 "flow_direction": s.get("flow_direction"),
                 "non_background_shape_nodes": s.get("non_background_shape_nodes"),
+                "closed_path_nodes": s.get("closed_path_nodes"),
+                "container_boxes": s.get("container_boxes"),
+                "placeholder_icon_groups": s.get("placeholder_icon_groups"),
                 "text_count": s.get("text_count"),
                 "fonts": s.get("fonts"),
                 "fills": s.get("fills"),
@@ -520,6 +450,7 @@ def main() -> int:
             "cli": {k: v for k, v in report["runtime_tools"]["cli_binaries"].items() if v},
         },
         "resources_yaml_path": report["resources_yaml_path"],
+        "has_image_gen_hint": report["has_image_gen_hint"],
         "report_written": args.out,
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))

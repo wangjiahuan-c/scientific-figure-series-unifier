@@ -1,42 +1,36 @@
 # SVG Series Unification & Asset Reuse Rules
 
-This reference documents the deterministic visual and structural rules enforced by `scripts/unify_series.py` and verified by `scripts/verify_series.py`.
+This reference documents the deterministic visual and structural rules implemented in `scripts/svg_utils.py`, `scripts/unify_series.py`, and `scripts/verify_series.py`.
 
 ## 1. Non-Negotiable Preservation Invariants
-1. **Canvas orientation & flow direction**: Never rotate or transpose `viewBox` (`landscape` stays `landscape`, `portrait` stays `portrait`). Preserve left-to-right or top-to-bottom stage flow.
-2. **Exact node and text counts**: Do not delete, merge, or invent scientific stage nodes or `<text>` labels.
-   - If the input SVG has an existing background `<rect>` (covering ≥ 85% of canvas), update its `fill` in place without adding a second `<rect>`.
-   - If the input SVG has NO background `<rect>`, apply `style="background-color: <bg>"` on `<svg>` and pass `--background` to `render_previews.py` so the `<rect>` count stays identical to the input.
+1. **Canvas orientation & flow direction**: Never rotate or transpose `viewBox` (`landscape` stays `landscape`, `portrait` stays `portrait`). Preserve left-to-right or top-to-bottom stage flow and 2D affine transforms (`matrix`/`translate`/`scale`/`rotate`).
+2. **Exact stage node and text counts**:
+   - Stage nodes include `rect`, `circle`, `ellipse`, `polygon`, **and closed filled `<path>` shapes** (excluding tiny arrowheads and open connectors).
+   - **Background rectangles** (`>= 85%` canvas or `100%` or `bg`/`background` class/id) are updated in place without adding extra `<rect>`s. If no background rect exists, `background-color` is set on `<svg>`.
+   - **Grouping / swimlane container boxes** (shapes enclosing `>= 2` inner stage nodes, dashed/unfilled frames enclosing child nodes, or explicit `container`/`swimlane`/`zone`/`group-frame` elements) are styled subtly (translucent neutral tint or `fill="none"`, thin muted stroke), never counted as stage nodes, never painted with opaque stage fills, and never assigned stage assets.
+   - **Unspecified decorative shapes** (small unlabelled badges/swatches or explicit `decor`/`badge` classes) preserve their resolved CSS colors and are never overwritten or turned black.
 3. **Scientific content & terminology**:
-   - Every text change must be authorized by `terms.csv` (alias → canonical normalization).
-   - Protected terms listed in `terms.csv` must appear verbatim after unification.
-   - Apply `terms.csv` normalization BEFORE stage matching so aliased stage names match both `stage_styles` and `assets_map.json` consistently.
+   - Apply `terms.csv` BEFORE stage matching using a single-pass longest-match alternation that locks `protected_terms` verbatim while replacing aliases cleanly even across `<tspan>` boundaries (e.g., `<tspan>样品</tspan><tspan>预处理</tspan>` → `样本前处理`).
+   - Never run blind XML pretty-printing (`ET.indent`) inside `<text>` elements, which would inject spurious whitespace between `<tspan>`s.
 
-## 2. Three-Layer SVG Styling Hierarchy
-SVGs often mix `<style>` CSS rules, inline `style="..."` declarations, and XML presentation attributes (`fill`, `stroke`, `font-family`, `font-size`). Updating only XML attributes fails whenever CSS or inline styles override them.
-- Neutralize conflicting `fill`, `stroke`, `stroke-width`, and `font-size` rules inside `<style>` blocks, and rewrite `font-family` rules to the canonical series font.
-- Update both XML attributes AND matching keys inside inline `style="..."`.
-- Use the **verbatim** `font_family` string from `style.json` across all `<text>` and `<tspan>` elements.
+## 2. CSS3 Colors & Cascade-Safe Styling
+SVGs frequently combine `<style>` blocks, CSS3 named colors (`steelblue`, `darkslategray`, `aliceblue`, `crimson`, `linen`, `mintcream`), `rgb()`/`hsl()`, inline `style="..."`, and XML presentation attributes.
+1. Parse all 148 standard CSS3/SVG named colors plus hex, `rgb()`/`rgba()`, and `hsl()`/`hsla()` into canonical `#RRGGBB` before WCAG contrast calculation and cross-figure comparison.
+2. Run specificity-ordered CSS cascade resolution (`resolve_css_styles`) onto every matched element's inline `style` BEFORE modifying `<style>` blocks—so decorative and non-unified shapes keep their exact original CSS colors instead of falling back to default `#000000`.
+3. Update both XML attributes and inline `style` consistently on unified nodes, connectors, and texts.
 
-## 3. Semantic Color Roles & WCAG Contrast
-Never flatten all shapes to a single fill color:
-- **Canvas background**: `palette.background`
-- **Stage/node fills**: Assign deterministically by normalized stage label (`stage_styles[stage_key]`) from `palette.role_colors`, `terms.csv` colors, or `palette.series_colors`. Recurring stages across `series_a`, `series_b`, `series_c`, ... MUST receive identical `fill`, `stroke`, `text_color`, and `asset_id`.
-- **Connectors & arrows**: Preserve `fill="none"` on open `<line>`, `<polyline>`, and `<path>` elements. Harmonize stroke color, stroke width, `stroke-linecap="round"`, and `<marker>` / standalone arrowhead polygons to `connectors.stroke` / `connectors.arrow_fill`.
-- **Text contrast**: Compute relative luminance of each node's `fill`. If the configured text color has contrast ratio `< 4.0` against the node fill, switch that node's label color to high-contrast `#1F2937` or `#FFFFFF`.
+## 3. Canonical Stage Identity & WCAG Contrast
+- Derive canonical stage keys by stripping leading numbering prefixes (`Step 1:`, `Stage 2 -`, `3.`, `(a)`, `步骤1：`) and indexing bilingual segments (`酶标仪检测 (Plate Reader)` → `酶标仪检测` & `plate reader`).
+- Recurring stages across `series_a`, `series_b`, `series_c` receive identical `fill`, `stroke`, `text_color`, and `asset_id` regardless of node order, shape primitive (`<path>` vs `<rect>`), or numbering prefix.
+- Compute WCAG relative luminance on every node fill; switch node text to `#1F2937` or `#FFFFFF` whenever configured text contrast falls below `4.0`.
 
 ## 4. Reusable Asset Injection (`<defs>` + `<use>`)
-When `assets_map.json` specifies reusable icon SVGs (e.g., `sample_tube.svg`, `incubator.svg`, `plate_reader.svg`):
-1. Harmonize each icon's stroke color/width and accent fills to match `style_config.json` (preserving `fill="none"` on hollow outlines).
-2. Store each icon once inside `<defs>` as `<g id="asset-<id>" data-asset-id="<id>" data-asset-file="<filename>">...</g>`.
-3. Instantiate the exact required `count` at each matched stage inside `<g id="unified-assets-layer" data-layer="unified-assets">` using `<g class="unified-asset-instance" data-asset-id="<id>" data-stage="<stage>"><use href="#asset-<id>" xlink:href="#asset-<id>" transform="translate(...) scale(...)"/></g>`.
-4. **Collision avoidance**:
-   - Prefer `top` inside the node when vertical headroom above the label fits the icon cleanly.
-   - Otherwise prefer `left` inside wide nodes and gently shift colliding centered/left-aligned labels to the right while keeping text inside the node box.
-   - Fall back to `above` for compact nodes.
-   - If the original figure contains rough placeholder icons inside matched stage groups, pass `--replace-existing-icons` after inspecting the SVG DOM.
+1. Harmonize each source icon SVG's stroke/fill to `style_config.json`, prefix all internal IDs (`<symbol_id>-<old_id>`, updating `url(#...)` and `href="#..."`) to prevent cross-asset ID collisions, and store once inside `<defs>`.
+2. Distinguish **per-node** count (`count_scope: "per_node"`, default) vs **per-figure total** quota (`count_scope: "per_figure"` or `total_count`/`per_figure_count`, distributed evenly across matching nodes in that figure).
+3. **CJK-aware collision avoidance**: Estimate real bounding boxes for CJK (`~1.02×` font size) and Latin text across multi-line `<tspan>`s. Test slots `top` → `left` (shifting text only if it stays cleanly inside the node box) → `right` → `top-left` → `above` (clamped to `viewBox`).
+4. When input figures contain rough or unmarked hand-drawn placeholder icon sub-groups inside matched stage groups, pass `--replace-existing-icons` to remove them before injecting the unified asset so icons never double up.
 
-## 5. Incremental Reuse for Newly Added or Replaced Figures
-When a new figure (`series_c.svg`) is added or an existing figure (`series_b.svg`) is replaced:
+## 5. Incremental Reuse for Added or Replaced Figures
 - Pass `--reuse-config <confirmed_style_config.json>` and `--assets-map <confirmed_asset_map.json>` to `scripts/unify_series.py`.
-- Previously confirmed `stage_styles`, palette, typography, connectors, and asset-to-stage bindings are preserved verbatim; any brand-new stage receives the next deterministic slot from `palette.series_colors` and is appended to the exported config.
+- Previously locked `stage_styles` remain immutable; recurring stages inherit exact fill/stroke/text/icon rules while newly introduced stages receive the next least-used palette color.
+- Re-render a comparison contact sheet and run `scripts/verify_series.py` across ALL figures in the updated series together.
