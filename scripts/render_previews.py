@@ -18,6 +18,7 @@ payload, and reports the exact backend used.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -47,6 +48,62 @@ from svg_utils import (
 )
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def read_png_text_chunks(png_path: Path) -> Dict[str, str]:
+    """Read standard PNG ancillary tEXt chunks (key\\x00value) using stdlib only."""
+    meta: Dict[str, str] = {}
+    if not png_path.is_file():
+        return meta
+    data = png_path.read_bytes()
+    if len(data) < 33 or data[:8] != PNG_SIG:
+        return meta
+    pos = 8
+    while pos + 12 <= len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        if pos + 12 + length > len(data):
+            break
+        ctype = data[pos + 4 : pos + 8]
+        payload = data[pos + 8 : pos + 8 + length]
+        if ctype == b"tEXt" and b"\x00" in payload:
+            k_b, v_b = payload.split(b"\x00", 1)
+            meta[k_b.decode("latin-1", errors="ignore")] = v_b.decode("latin-1", errors="ignore")
+        elif ctype == b"IEND":
+            break
+        pos += 12 + length
+    return meta
+
+
+def inject_png_text_chunks(png_path: Path, chunks: Dict[str, str]) -> None:
+    """Insert valid CRC32'd PNG tEXt chunks right before IEND for SVG-to-PNG provenance."""
+    if not png_path.is_file() or not chunks:
+        return
+    data = png_path.read_bytes()
+    if len(data) < 33 or data[:8] != PNG_SIG:
+        return
+    pos = 8
+    out = bytearray(data[:8])
+    inserted = False
+    while pos + 12 <= len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        end = pos + 12 + length
+        if end > len(data):
+            return
+        ctype = data[pos + 4 : pos + 8]
+        if ctype == b"IEND" and not inserted:
+            for k, v in chunks.items():
+                body = b"tEXt" + k.encode("latin-1", errors="ignore") + b"\x00" + v.encode("latin-1", errors="ignore")
+                crc = zlib.crc32(body) & 0xFFFFFFFF
+                out.extend(struct.pack(">I", len(body) - 4))
+                out.extend(body)
+                out.extend(struct.pack(">I", crc))
+            inserted = True
+        out.extend(data[pos:end])
+        pos = end
+        if ctype == b"IEND":
+            break
+    if inserted:
+        png_path.write_bytes(bytes(out))
 
 
 def inspect_png_header(png_path: Path) -> Dict[str, Any]:
@@ -516,8 +573,13 @@ def main() -> int:
             except Exception as exc:
                 err_msg = f"{err_msg}; pillow-fallback: {exc}"
 
+        if rendered and png_path.is_file():
+            svg_sha = hashlib.sha256(svg_path.read_bytes()).hexdigest()
+            inject_png_text_chunks(png_path, {"svg_sha256": svg_sha, "svg_file": svg_path.name, "render_backend": used_backend})
+
         check = inspect_png_header(png_path) if rendered else {"valid": False, "error": err_msg or "render failed"}
         if check.get("valid"):
+            check["svg_sha256"] = hashlib.sha256(svg_path.read_bytes()).hexdigest()
             rendered_pngs.append(png_path)
         else:
             ok_all = False

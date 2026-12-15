@@ -156,9 +156,13 @@ Read `references/output-contract-checklist.md` and `templates/result.template.js
 
 ---
 
-### Phase 5: Automated QA & Repair Loop
+### Phase 5: Automated QA, Geometry/Connector Audit & Targeted Repair Loop
 
-Run `verify_series.py` across **all** figures in the series (original + added/replaced):
+Run `verify_series.py` across **all** figures in the series (original + added/replaced). It checks NOT only counts, but also:
+- **Actual `<use>` `href`/`xlink:href` resolution & normalized asset geometry** (compared against authorized source SVGs ignoring authorized recoloring; never trusting `data-asset-id` alone),
+- **Directed connector graph** (`from_stage -> to_stage` start/end & arrow direction, allowing equivalent path expressions and legal slight moves while flagging missing lines, reversed arrows, and unattachable ambiguous connectors for local preview review without guessing),
+- **Frozen `stage_styles` color consistency** across existing and newly added figures, and
+- **SVG-to-PNG preview freshness** (embedded PNG `tEXt` `svg_sha256` digest + localized 32×32 tile pixel diff on legacy PNGs).
 
 ```bash
 python3 -B "$SKILL_DIR/scripts/verify_series.py" \
@@ -166,6 +170,7 @@ python3 -B "$SKILL_DIR/scripts/verify_series.py" \
   --output-svgs /app/output/series_a.svg /app/output/series_b.svg \
   --style-config /app/output/style_config.json \
   --asset-map /app/output/asset_map.json \
+  --asset-dir /input/inputs/series \
   --terms /input/inputs/series/terms.csv \
   --png-dir /app/output \
   --require-png \
@@ -177,7 +182,19 @@ python3 -B "$SKILL_DIR/scripts/verify_series.py" \
 
 (Omit `--asset-map`, `--terms`, or `--require-png` only when not applicable to the case; use `--png-files` if PNG filenames differ from SVG stems.)
 
-If `verify_series.py` exits non-zero (`passed: false`): read `errors` and `warnings` in `/app/work/verify_report.json`, fix the root cause, re-render previews if SVGs changed, and re-verify until `passed: true` (`exit 0`).
+If `verify_series.py` exits non-zero (`passed: false`) and outputs structured `repair_actions`: run targeted surgical repair (which ONLY fixes wrong asset references, restores missing connectors from input SVGs, or reverses flipped arrows — aborting if node count, orientation, or scientific text would change — then re-renders fresh PNGs and contact sheet from the final SVGs):
+
+```bash
+python3 -B "$SKILL_DIR/scripts/repair_series.py" \
+  --verify-report /app/work/verify_report.json \
+  --input-svgs /input/inputs/series/series_a.svg /input/inputs/series/series_b.svg \
+  --output-svgs /app/output/series_a.svg /app/output/series_b.svg \
+  --style-config /app/output/style_config.json \
+  --png-dir /app/output \
+  --contact-sheet /app/work/contact_sheet.png
+```
+
+Re-run `verify_series.py` until `passed: true` (`exit 0`), and inspect each final PNG at actual size plus the contact sheet. For Track 2 cases requiring an actual image-generation API call, verify the real tool invocation, generated reference images, and labels directly (pure SVG checks do not verify the raster generation path).
 
 ---
 
@@ -186,8 +203,9 @@ If `verify_series.py` exits non-zero (`passed: false`): read `errors` and `warni
 - `scripts/svg_utils.py` — Shared pure-stdlib 148 CSS3 color parser, 2D affine matrix stack, `<path>` geometry/bbox parser, CSS `<style>` cascade resolver, CJK text width estimator, and element classifier.
 - `scripts/inspect_case.py` — Phase 1 case, input SVG/asset/style/terms, `output_contract`, `resources.yaml`, and tool discovery.
 - `scripts/unify_series.py` — Track 1 deterministic SVG unification, `<defs>`/`<use>` asset injection (`per_node` & `per_figure`), cross-`<tspan>` `terms.csv` normalization/protection, and reusable config export/reuse.
-- `scripts/render_previews.py` — Multi-backend SVG-to-PNG preview renderer, PNG CRC/zlib validator, and side-by-side comparison contact sheet generator.
+- `scripts/render_previews.py` — Multi-backend SVG-to-PNG preview renderer embedding `svg_sha256` PNG `tEXt` provenance, PNG CRC/zlib validator, and side-by-side comparison contact sheet generator.
 - `scripts/build_gen_spec.py` — Track 2 style bible and asset-anchor prompt compiler for raster/image-generation workflows.
-- `scripts/verify_series.py` — Independent QA verifying cross-figure consistency, orientation/node/text preservation, exact asset counts, DOM ID integrity, PNG validity, and `output_contract`.
+- `scripts/verify_series.py` — Independent QA verifying actual `<use>` `href` & recolor-invariant asset geometry, directed connector graph, cross-figure & frozen `stage_styles` consistency, orientation/node/text preservation, SVG↔PNG preview freshness, structured `repair_actions`, and `output_contract`.
+- `scripts/repair_series.py` — Targeted surgical SVG repairer with zero-content-drift guard and fresh PNG/contact-sheet re-render.
 - `references/` — Detailed rules for SVG unification, image-gen consistency, and `output_contract` compliance.
 - `templates/` — JSON Schemas for `style_config.json`, `asset_map.json`, and baseline `result.json`.
