@@ -23,7 +23,7 @@
 
 ## 好作品
 
-本 Skill 采用**“透明分步 Agent 工作流 + 纯标准库确定性工具带 + 并排目视校验 + 独立取证审计”**架构，全包 17 个纯 UTF-8 文本文件（无二进制、无缓存、无外部依赖），适配 Harbor / DeepSeek Harness 运行约定（`/skills/weekly-skill` 或 `/app/submission`）：
+本 Skill 采用**“透明分步 Agent 工作流 + 纯标准库确定性工具带 + 并排目视校验 + 独立取证审计”**架构，全包 17 个纯 UTF-8 文本文件（无二进制、无缓存，核心统一工具使用标准库，PNG 需可用渲染器，拼图和非空白检查需 Pillow），适配 Harbor / DeepSeek Harness 运行约定（`/skills/weekly-skill` 或 `/app/submission`）：
 
 ### 文件分工与关键机制
 - `SKILL.md`：Skill 主入口，含规范 YAML frontmatter、路径解析、硬性不变量、基于 `environment/resources.yaml` 的双轨路由，以及“勘察 → 统一 → 渲染并排拼图目检 → 按 `output_contract` 写 `result.json` → 自动质检修复”5 阶段流程。
@@ -41,25 +41,30 @@
   - 图标嵌入 `<defs>` 时自动为内部 `id` 加前缀并重写 `url(#...)`/`href="#..."`，消除跨图标 ID 冲突；
   - 区分 `per_node`（单节点数）与 `per_figure`（整图总配额跨匹配节点分配）双模式素材计数；
   - 支持 `--replace-existing-icons` 清理匹配阶段组内旧占位图标，支持 `--reuse-config` 零漂移增量新增/替换图稿（已锁定 `stage_styles` 保持不可变）。
-- `scripts/render_previews.py`：按 `cairosvg` → `rsvg-convert` → `resvg` → `inkscape` → ImageMagick → 升级版 `Pillow` 兜底渲染 PNG，写入标准 `tEXt` `svg_sha256` 溯源块，校验 PNG 文件头/CRC/zlib 完整性，并支持 `--contact-sheet` 生成并排对比拼图供目视审查。
+- `scripts/render_previews.py`：按 `cairosvg` → `rsvg-convert` → `resvg` → `inkscape` → ImageMagick → 升级版 `Pillow` 兜底（支持 148 CSS3 色、2D 矩阵、`<style>`、闭合 `<path>`、多行 `<tspan>` 及中文字体自动探测）渲染 PNG，校验 PNG 文件头/CRC/zlib 完整性，并支持 `--contact-sheet` 生成并排对比拼图供目视审查。
 - `scripts/build_gen_spec.py`：Track 2 栅格/生图模型规格编译器，输出锁定风格圣经、素材锚点数量与术语锁的 `gen_spec.json`。
-- `scripts/verify_series.py`：独立自动质检器，核验实际 `<use>` 的 `href`/`xlink:href` 与忽略授权重着色的规范化素材几何指纹（不盲信外层 `data-asset-id`）、节点级有向连接图（起止节点与箭头方向，对等价路径写法与编号变化零误拦，歧义连接标出局部预览复核而不强行补线）、冻结 `stage_styles` 同对象颜色一致性、PNG 嵌入 `svg_sha256` 与实时分块像素对比（拦截错配旧预览），并输出结构化 `repair_actions`。
-- `scripts/repair_series.py`：消费 `repair_actions` 执行定点手术修复（仅恢复错引用、补回缺失连线或翻转反向箭头，严守节点数/方向/科学文本零变更一票否决护栏），并从终稿 SVG 重渲染 PNG 与拼图。
+- `scripts/verify_series.py`：独立自动质检器，核验 XML/ID 唯一性/引用完整性、横纵方向与节点/文本数保留、跨图字体/描边/规范阶段色一致、双模式精确素材计数、图标重叠/越界与压字预警、术语保护、PNG CRC/zlib/非空白检查、传入渲染报告时的 SVG 与 PNG 配对摘要及 `result.json` 对 `output_contract` 的逐字段校验。
 - `references/`（3 份规则手册）与 `templates/`（3 份 JSON Schema 与结果模板）。
 
 ---
 
 ## 好效果
 
-### 已完成的本地实际验证（含 v3 #161365 基线对照、四项破坏测试、零误拦变体、定向修复与盲验第三图）
-1. **旧版 A（#161365，76.50 分）vs 候选版 B 同输入对照（基于 `adv01` 临时副本）**：
-   - **四项破坏测试（断线 `M 230 170 L 305 170`、错 `<use>` 引用 `#asset-sample_tube → #asset-incubator` 且保持外层 `data-asset-id` 不变、箭头反向、保留错配旧 PNG）**：旧版 A 全部返回 `passed=true, errors=0, warnings=0`；候选版 B **4/4 全部检出并定位到图名、节点、期望/实得对象或连接方向**，同时识别错配旧 PNG。
-   - **三项合法变体零误拦**：将连线改写为等价路径（`H` 水平命令与三次贝塞尔曲线 `C`）、对授权素材内部做合法重着色、更改阶段编号前缀（`Sample Prep → Step 3: Sample Prep`），候选版 B **0 误拦通过**。
-   - **定向修复与重渲染闭环**：运行 `repair_series.py` 对断线、错引用、反向箭头三份错图分别执行定点修复并从终稿 SVG 重渲染 PNG 与拼图，复核 `verify_series.py` 全部回到 **0 错误**，节点数与科学文本 100% 未变更。
-   - **盲验新增重排第三图（`series_c.svg`）**：仅读取前两张冻结的 `style_config.json` 与 `asset_map.json` 统一并重排节点顺序（`1. Plate Reader → 2. Sample Prep → 3. Incubation`），三图与拼图逐张目检一致；人为向 `series_c` 注入同对象变色、借错图标、箭头反向后全部被定位检出。
-2. **既有基线与高难对抗回归保持 0 退步**：`01-01` 至 `01-06`、`ADV-01`/`ADV-02`/`ADV-03` 既有能力完整保留。
+### 历史基线的本地验证（基于公开清单结构 + 对抗反例集 + 渲染目检）
+针对公开数据集 `paper2arm-task-challenge-c6011c12-86d907f2@1` 的 `01-01` 至 `01-04` 清单结构及新增的 3 组高难对抗反例，在本地 Python 3.12.13（纯标准库 + `uv run --with pillow --with jsonschema` 渲染与 Schema 校验环境）实际跑通全部 **11 项端到端验证**，并逐张打开并排渲染拼图完成目视检查：
+
+1. **基线回归 8 项全部 0 错误通过**：
+   - `01-01`（2 图横竖异构 + 嵌套 `style.json`）、`01-02`（3 图 + 扁平 `style.json` + 深底 `#1E3A5F` 自动白字对比度）、`01-03`（`sample_tube×2` / `incubator×1` / `plate_reader×1` 精确数量与素材分离）、`01-04`（`terms.csv` 别名替换 + 受保护术语保留）、`01-05`（复用配置增量加入 `series_c.svg` 并保留旧图记录）、`01-06`（Track 2 `build_gen_spec.py` 编译）、`edge-zh`（中文扁平 DOM + 列表 `assets_map.json`）、`negative-qa`（注入 4 项故障全部准确拦截）。
+2. **对抗反例 `ADV-01`（闭合 `<path>` + 大分组框 + CSS3 命名色 + 局部 `<style>` 装饰图形 + `translate`/`scale` 乱序重排）**：
+   - 旧 73.50 分基线版失败 19 项（9 个 CSS3 命名色未解析、闭合 `<path>` 节点漏检漏素材、大分组容器被刷实色且计为节点、装饰圆/带被误改、多图标 `id="g1"` 冲突）；
+   - 新版 **0 错误 0 警告通过**，JSON Schema 校验通过，并排渲染图目检确认：`Wet-Lab Preparation Zone` 容器呈浅灰细框不遮子图，右上角 `cornflowerblue` 装饰徽标保留原色未变黑，闭合 `<path>` 与 `<rect>` 跨图同色且图标精确。
+3. **对抗反例 `ADV-02`（带序号前缀 + 跨 `<tspan>` 中英双语标签 + 受保护术语 + 无 `class="icon"` 手绘占位图标 + 单节点 vs 整图配额计数）**：
+   - 旧基线版失败 7 项（跨 `<tspan>` 术语替换失效、旧手绘占位图标未删且被计为 2 个多余节点、带序号阶段与不带序号阶段配色错位、整图配额 2 支试管被误刷成 4 支）；
+   - 新版 **0 错误 0 警告通过**，并排渲染图目检确认：`Step 1: 样品`+`预处理` 跨 `<tspan>` 精准替换为 `Step 1: 样本前处理`，`PBS 缓冲液` 与 `pH 7.4` 原样保留，旧手绘占位图彻底清理无双图标，逆序图 B 两个 `样本前处理` 节点按 `count_scope="per_figure"` 各分得 1 支（整图共 2 支），中文字体清晰无压字。
+4. **对抗反例 `ADV-03`（复用 `ADV-01` 输出配置增量加入含闭合 `<path>` 与带编号阶段 `Step 1: Sample Prep` 的 `series_c.svg`）**：
+   - 旧基线版失败 3 项；新版 **0 错误 0 警告通过**，旧 `stage_styles` 逐字节无漂移，新增图闭合 `<path>` 自动继承 `#F0F8FF` 与 `sample_tube×2`，新阶段 `Data QC` 自动分配未用色 `#E6E6FA`，三图联合 `verify_series.py` 0 错误通过。
 
 ### 已知限制与未验证边界
-- **生图路径声明**：纯 SVG 验证不能证明远程生图模型 API 路径已通过；本地环境未接入真实远程生图大模型 API，Track 2 仅验证了 `build_gen_spec.py` 规格编译与结构校验。若正式题面要求实际生图，须按容器可用工具真实调用并核对参考图与标签、保留真实调用证据。
-- 本地 Windows 环境未安装 `cairosvg` / `rsvg-convert` / `resvg`，本地 PNG 预览与拼图实测走 `render_previews.py` 的 `pillow-fallback` 路径（不支持复杂 `<filter>` 滤镜）；在装有原生 SVG 渲染器的 Linux 评测环境中会自动优先切换原生后端。
-- 若连线起止端无法可靠归属至两个不同阶段节点，工具仅在 `ambiguous_connector_reviews` 中给出局部包围盒供视觉复核，绝不强行补线。
+- 本地环境未接入真实远程生图大模型 API，Track 2 仅验证了 `build_gen_spec.py` 规格编译与结构校验；实际生图质量取决于评测容器 `environment/resources.yaml` 提供的具体生图模型能力。
+- 本地 Windows 环境未安装 `cairosvg` / `rsvg-convert` / `resvg`，本地 PNG 预览与拼图实测走的是 `render_previews.py` 的升级版 `pillow-fallback` 路径；该兜底路径遇到无法还原的自定义标记或缺少中文字体时会告警，需核对原图。它不支持复杂 SVG `<filter>` 滤镜或虚线描边渲染（SVG 源码中 `stroke-dasharray` 完整保留），在装有原生 SVG 渲染器的 Linux 评测环境中会自动优先切换原生后端。
+- 若输入 SVG 的阶段节点既无文本标签也无任何 `id`/`data-stage` 语义属性，自动素材映射会输出告警，需 Agent 检查 DOM 并在工作区补充显式别名映射后重跑。

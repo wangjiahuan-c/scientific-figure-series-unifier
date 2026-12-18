@@ -30,6 +30,14 @@ from svg_utils import (
     SVG_NS,
     XLINK_NS,
     apply_matrix,
+    arrow_marker_ids,
+    arrow_marker_orients,
+    inherited_prop,
+    is_eligible_for_added_arrowhead,
+    is_non_connector_line,
+    is_stroke_visible,
+    marker_kind,
+    unwrap_marker_shape,
     box_contains,
     boxes_overlap,
     build_parent_map,
@@ -91,6 +99,9 @@ def first_val(data: Dict[str, Any], paths: Sequence[str], default: Any = None) -
         if ok:
             return cur
     return default
+
+
+SOLID_FILL_KEYS = ("node.fill", "nodes.fill", "node_fill", "box_fill", "fill")
 
 
 def normalize_style_config(
@@ -210,7 +221,7 @@ def normalize_style_config(
     if not series_colors:
         series_colors = list(cfg.get("palette", {}).get("series_colors", []))
     if not series_colors:
-        solid = first_val(merged_style, ["node.fill", "nodes.fill", "node_fill", "box_fill", "fill"], None)
+        solid = first_val(merged_style, SOLID_FILL_KEYS)
         if isinstance(solid, str) and not any(k in merged_style for k in ("secondary", "secondary_color", "secondary_fill")):
             ns = normalize_hex_color(solid)
             series_colors = [ns] if ns else [primary, secondary]
@@ -343,11 +354,11 @@ def normalize_style_config(
                 first_val(
                     merged_style,
                     ["icons.size", "icon_size", "asset_size", "assets.size"],
-                    cfg.get("icons", {}).get("size", 24),
+                    cfg.get("icons", {}).get("size", 28),
                 )
             )
         )
-        or 24.0
+        or 28.0
     )
 
     icon_stroke_width = float(
@@ -426,6 +437,7 @@ def normalize_style_config(
             "stroke_width": connector_width,
             "marker_id": "unified-arrowhead",
             "arrow_fill": connector,
+            "has_arrowheads": bool(cfg.get("connectors", {}).get("has_arrowheads", False)),
         },
         "icons": {
             "size": icon_size,
@@ -623,10 +635,11 @@ def apply_terms_to_svg(root: ET.Element, figure_name: str, terms_rules: Dict[str
 
 def resolve_asset_file(asset_ref: str, search_dirs: Sequence[Path]) -> Optional[Path]:
     ref_path = Path(asset_ref)
+    if ref_path.is_absolute():
+        return ref_path if ref_path.is_file() else None
+    if ref_path.parent != Path("."):
+        return next((d / ref_path for d in search_dirs if (d / ref_path).is_file()), None)
     for d in search_dirs:
-        cand = d / asset_ref
-        if cand.is_file():
-            return cand
         cand2 = d / ref_path.name
         if cand2.is_file():
             return cand2
@@ -672,7 +685,25 @@ def parse_assets_map(
     def register_asset(asset_ref: str, explicit_id: Optional[str] = None) -> str:
         resolved = resolve_asset_file(asset_ref, search_dirs)
         fname = resolved.name if resolved else Path(asset_ref).name
-        aid = slugify(explicit_id or Path(fname).stem)
+        source = str(resolved) if resolved else asset_ref
+        portable = Path(asset_ref).as_posix() if not Path(asset_ref).is_absolute() else fname
+        if resolved:
+            res_abs = resolved.resolve()
+            if not any((d / portable).resolve() == res_abs for d in search_dirs):
+                portable = next(
+                    (res_abs.relative_to(d.resolve()).as_posix() for d in search_dirs if res_abs.is_relative_to(d.resolve())),
+                    fname,
+                )
+        if not explicit_id:
+            for key, entry in assets_registry.items():
+                if Path(entry["source_path"]) == Path(source):
+                    return key
+        stem = explicit_id or str(Path(portable).with_suffix("").as_posix())
+        aid = slugify(stem)
+        if stem != aid or (not explicit_id and Path(portable).suffix != ".svg"):
+            aid += "-" + hashlib.sha256((explicit_id or portable).encode()).hexdigest()[:12]
+        if aid in assets_registry and Path(assets_registry[aid]["source_path"]) != Path(source):
+            raise ValueError(f"Conflicting sources for asset ID '{aid}': {source}")
         if aid not in assets_registry:
             vb = None
             sha = None
@@ -686,7 +717,8 @@ def parse_assets_map(
                     vb = "0 0 24 24"
             assets_registry[aid] = {
                 "asset_id": aid,
-                "source_path": str(resolved) if resolved else asset_ref,
+                "source_path": source,
+                "_portable": portable,
                 "filename": fname,
                 "sha256": sha,
                 "symbol_id": f"asset-{aid}",
@@ -705,10 +737,7 @@ def parse_assets_map(
         placement: str = "auto",
         explicit_asset_id: Optional[str] = None,
     ) -> None:
-        aid = (
-            next((k for k, v in assets_registry.items() if v["filename"].lower() == Path(asset_ref).name.lower()), None)
-            or register_asset(asset_ref, explicit_asset_id)
-        )
+        aid = register_asset(asset_ref, explicit_asset_id)
         keys = [stage]
         if match_keys:
             keys.extend(match_keys)
@@ -748,10 +777,24 @@ def parse_assets_map(
             out["figure_instances"] = {}
         for aid, ainfo in out.get("assets", {}).items():
             resolved = resolve_asset_file(ainfo.get("source_path") or ainfo.get("filename") or f"{aid}.svg", search_dirs)
-            if resolved:
+            if resolved and resolved.is_file():
+                actual_sha = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                prev_sha = ainfo.get("previous_sha256") or ainfo.get("sha256")
+                source = Path(ainfo.get("source_path") or resolved.name)
+                ainfo["_portable"] = resolved.name if source.is_absolute() else source.as_posix()
                 ainfo["source_path"] = str(resolved)
-                if not ainfo.get("sha256"):
-                    ainfo["sha256"] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                if prev_sha and prev_sha != actual_sha:
+                    ainfo["previous_sha256"] = prev_sha
+                    ainfo["sha256_changed"] = True
+                    ainfo["sha256"] = actual_sha
+                    out.setdefault("_drift_warnings", []).append(
+                        f"Asset '{aid}' source file '{resolved.name}' changed SHA-256 on reuse: "
+                        f"{prev_sha[:12]} -> {actual_sha[:12]} (using updated source digest; verify whole series)"
+                    )
+                else:
+                    ainfo["sha256"] = actual_sha
+                    ainfo.pop("previous_sha256", None)
+                    ainfo.pop("sha256_changed", None)
         for m in out.get("stage_mappings", []):
             m.setdefault("count_scope", "per_node")
         return out
@@ -781,6 +824,7 @@ def parse_assets_map(
                 or item.get("asset_id")
                 or ""
             )
+            explicit = item.get("asset_id") or (asset_ref if asset_ref in asset_lookup else None)
             if asset_ref in asset_lookup:
                 asset_ref = asset_lookup[asset_ref]
             if not stage or not asset_ref:
@@ -798,6 +842,7 @@ def parse_assets_map(
                     extra_keys.extend(str(x) for x in ev)
             add_mapping(
                 stage=str(stage),
+                explicit_asset_id=explicit,
                 asset_ref=str(asset_ref),
                 count=count,
                 count_scope=scope,
@@ -837,18 +882,20 @@ def parse_assets_map(
                 for st_name, val in sub.items():
                     if isinstance(val, str):
                         ref = asset_lookup.get(val, val)
-                        add_mapping(st_name, ref)
+                        add_mapping(st_name, ref, explicit_asset_id=val if val in asset_lookup else None)
                     elif isinstance(val, dict):
                         ref = (
                             val.get("asset") or val.get("filename") or val.get("file")
                             or val.get("svg") or val.get("icon") or val.get("path") or val.get("asset_id") or ""
                         )
+                        explicit = val.get("asset_id") or (ref if ref in asset_lookup else None)
                         ref = asset_lookup.get(str(ref), str(ref))
                         if ref:
                             cnt, sc = _detect_count_and_scope(val)
                             add_mapping(
                                 st_name,
                                 ref,
+                                explicit_asset_id=explicit,
                                 count=cnt,
                                 count_scope=sc,
                                 figures=val.get("figures") if isinstance(val.get("figures"), list) else [],
@@ -873,6 +920,7 @@ def parse_assets_map(
                         add_mapping(
                             k,
                             asset_lookup.get(str(ref), str(ref)),
+                            explicit_asset_id=v.get("asset_id") or (ref if ref in asset_lookup else None),
                             count=cnt,
                             count_scope=sc,
                             figures=v.get("figures") if isinstance(v.get("figures"), list) else [],
@@ -901,27 +949,27 @@ def ensure_defs(root: ET.Element) -> ET.Element:
     return defs
 
 
-def upsert_unified_arrowhead(defs: ET.Element, style_cfg: Dict[str, Any]) -> str:
-    marker_id = style_cfg["connectors"].get("marker_id", "unified-arrowhead")
+def upsert_unified_arrowhead(
+    root: ET.Element,
+    defs: ET.Element,
+    style_cfg: Dict[str, Any],
+    arrows: Set[str],
+    orient: str = "auto-start-reverse",
+    marker_id_override: Optional[str] = None,
+    recolor_existing: bool = True,
+) -> str:
+    marker_id = marker_id_override or style_cfg["connectors"].get("marker_id", "unified-arrowhead")
     arrow_fill = style_cfg["connectors"].get("arrow_fill") or style_cfg["connectors"]["stroke"]
 
-    existing_ids: Set[str] = set()
-    for elem in defs.iter():
-        if local_tag(elem.tag) == "marker":
-            mid = elem.get("id")
-            if mid:
-                existing_ids.add(mid)
-            for child in elem.iter():
-                ctag = local_tag(child.tag)
-                if ctag in ("path", "polygon", "polyline", "circle"):
-                    cur_fill = (get_effective_prop(child, "fill") or "").lower()
-                    cur_stroke = (get_effective_prop(child, "stroke") or "").lower()
-                    if cur_fill != "none":
-                        set_visual_prop(child, "fill", arrow_fill)
-                    if cur_stroke and cur_stroke != "none":
-                        set_visual_prop(child, "stroke", arrow_fill)
-
-    if marker_id not in existing_ids:
+    by_id = {e.get("id"): e for e in root.iter() if e.get("id")}
+    if recolor_existing:
+        for mid in arrows:
+            unwrapped = unwrap_marker_shape(by_id[mid])
+            if unwrapped is not None:
+                set_visual_prop(unwrapped[0], "fill", arrow_fill)
+    while marker_id in by_id and (marker_id not in arrows or (by_id[marker_id].get("orient") or "") != orient):
+        marker_id += "-arrow"
+    if marker_id not in by_id:
         marker = ET.SubElement(
             defs,
             qtag("marker"),
@@ -932,7 +980,7 @@ def upsert_unified_arrowhead(defs: ET.Element, style_cfg: Dict[str, Any]) -> str
                 "refY": "5",
                 "markerWidth": "7",
                 "markerHeight": "7",
-                "orient": "auto-start-reverse",
+                "orient": orient,
             },
         )
         ET.SubElement(marker, qtag("path"), {"d": "M 0 1.5 L 9 5 L 0 8.5 z", "fill": arrow_fill})
@@ -950,27 +998,43 @@ def harmonize_asset_subtree(icon_root: ET.Element, style_cfg: Dict[str, Any], sy
     primary_tint = palette_fills[0] if palette_fills else style_cfg["palette"]["primary"]
 
     wrapper = ET.Element(qtag("g"))
+    for prop in ("transform", "display", "visibility", "opacity", "fill-opacity", "stroke-opacity"):
+        val = get_effective_prop(icon_root, prop)
+        if val:
+            wrapper.set(prop, val)
     for child in icon_root:
         ctag = local_tag(child.tag)
         if ctag in ("metadata", "title", "desc", "style"):
             continue
         cloned = copy.deepcopy(child)
+        cloned_parents = build_parent_map(cloned)
+        cloned_parents[cloned] = icon_root
         for el in cloned.iter():
             etag = local_tag(el.tag)
             if etag in ("path", "rect", "circle", "ellipse", "polygon", "polyline", "line"):
-                raw_fill = get_effective_prop(el, "fill")
-                raw_stroke = get_effective_prop(el, "stroke")
+                raw_fill = inherited_prop(el, cloned_parents, "fill")
+                raw_stroke = inherited_prop(el, cloned_parents, "stroke")
+                fill_op = parse_number(inherited_prop(el, cloned_parents, "fill-opacity"))
+                stroke_op = parse_number(inherited_prop(el, cloned_parents, "stroke-opacity"))
                 cur_fill = normalize_hex_color(raw_fill)
                 cur_stroke = normalize_hex_color(raw_stroke)
+                if fill_op is not None and fill_op <= 0.0:
+                    cur_fill = "none"
+                if stroke_op is not None and stroke_op <= 0.0:
+                    cur_stroke = "none"
                 if cur_stroke and cur_stroke not in ("none", "transparent") and not str(cur_stroke).startswith("url("):
                     set_visual_prop(el, "stroke", icon_stroke)
                     set_visual_prop(el, "stroke-width", icon_sw)
                     set_visual_prop(el, "stroke-linecap", "round")
                     set_visual_prop(el, "stroke-linejoin", "round")
+                elif cur_stroke in ("none", "transparent"):
+                    set_visual_prop(el, "stroke", "none")
                 if cur_fill and str(cur_fill).startswith("url("):
                     # Keep gradient/pattern reference (IDs will be prefixed below)
                     pass
-                elif cur_fill and cur_fill not in ("none", "transparent", "#FFFFFF"):
+                elif cur_fill in ("none", "transparent"):
+                    set_visual_prop(el, "fill", "none")
+                elif cur_fill and cur_fill != "#FFFFFF":
                     lum = relative_luminance(cur_fill)
                     if lum is not None and lum > 0.72:
                         set_visual_prop(el, "fill", primary_tint)
@@ -1269,6 +1333,7 @@ def unify_single_svg(
     terms_rules: Dict[str, Any],
     icon_placement_override: str = "auto",
     replace_existing_icons: bool = False,
+    add_missing_arrowheads: bool = False,
 ) -> Dict[str, Any]:
     tree = ET.parse(svg_path)
     root = tree.getroot()
@@ -1352,12 +1417,37 @@ def unify_single_svg(
             set_visual_prop(cel, "rx", rx_str)
             set_visual_prop(cel, "ry", rx_str)
 
-    # Step 5: Ensure unified arrowhead markers in <defs>
+    # Step 5: Ensure unified arrowhead markers in <defs> (preserving marker-start orient="auto")
     defs = ensure_defs(root)
-    upsert_unified_arrowhead(defs, style_cfg)
+    arrow_orients = arrow_marker_orients(root)
+    arrows = set(arrow_orients)
+    unified_marker_id = upsert_unified_arrowhead(root, defs, style_cfg, arrows)
+    need_auto_start = any(
+        not is_non_connector_line(c, parent_map)
+        and marker_kind(c, "marker-start", arrows, arrow_orients) == "arrow-auto"
+        for c in connectors
+    )
+    unified_marker_auto_id = (
+        upsert_unified_arrowhead(
+            root,
+            defs,
+            style_cfg,
+            arrows,
+            orient="auto",
+            marker_id_override=f"{style_cfg['connectors'].get('marker_id', 'unified-arrowhead')}-auto",
+            recolor_existing=False,
+        )
+        if need_auto_start
+        else unified_marker_id
+    )
 
     # Step 6: Assign & apply deterministic cross-figure stage styles to every stage node
     palette_list = style_cfg["palette"]["series_colors"]
+    raw_style = style_cfg.get("raw_input_style", {})
+    solid = len(palette_list) == 1 and any(
+        first_val(section, SOLID_FILL_KEYS) is not None
+        for section in (raw_style, *(raw_style.get(k, {}) for k in ("style", "global", "defaults")))
+    )
     stroke_color = style_cfg["palette"]["stroke"]
     stroke_w_str = fmt_num(style_cfg["geometry"]["stroke_width"])
     base_text_color = style_cfg["palette"]["text"]
@@ -1385,9 +1475,25 @@ def unify_single_svg(
         if skey not in stage_styles:
             if term_color:
                 fill_color = term_color
+            elif solid:
+                fill_color = palette_list[0]
             else:
-                used_fills = Counter(st.get("fill") for st in stage_styles.values() if st.get("fill"))
-                fill_color = min(palette_list, key=lambda c: used_fills[c])
+                used_fills = Counter(str(st.get("fill") or "").upper() for st in stage_styles.values() if st.get("fill"))
+                unused_palette = [c for c in palette_list if str(c).upper() not in used_fills]
+                if unused_palette:
+                    fill_color = unused_palette[0]
+                else:
+                    overflow_pool = [
+                        style_cfg["palette"].get("neutral") or "#F3F4F6",
+                        "#F3F4F6",
+                        "#F3E8FF",
+                        "#FCE7F3",
+                        "#ECFEFF",
+                        "#FEF9C3",
+                        "#E0E7FF",
+                    ]
+                    unused_overflow = [c for c in overflow_pool if c and str(c).upper() not in used_fills]
+                    fill_color = unused_overflow[0] if unused_overflow else min(palette_list, key=lambda c: used_fills[str(c).upper()])
             stage_styles[skey] = {
                 "fill": fill_color,
                 "stroke": stroke_color,
@@ -1414,20 +1520,45 @@ def unify_single_svg(
             set_visual_prop(elem, "rx", rx_str)
             set_visual_prop(elem, "ry", rx_str)
 
-    # Step 7: Unify connectors & arrows
+    warnings: List[str] = []
+    # Step 7: Unify connectors & arrows (never invent arrows unless explicitly authorized)
     conn_stroke = style_cfg["connectors"]["stroke"]
     conn_w_str = fmt_num(style_cfg["connectors"]["stroke_width"])
     arrow_fill = style_cfg["connectors"].get("arrow_fill") or conn_stroke
+    node_boxes = [n["abs_bbox"] for n in node_shapes]
+    ah_centers: List[Tuple[float, float]] = []
+    for ah in arrow_heads:
+        ah_bb = get_shape_bbox(ah)
+        if ah_bb is not None:
+            wb = world_box(world_matrix(ah, parent_map), ah_bb)
+            ah_centers.append((wb[0] + wb[2] / 2.0, wb[1] + wb[3] / 2.0))
     for conn in connectors:
+        if is_non_connector_line(conn, parent_map) or not is_stroke_visible(conn, parent_map):
+            conn.set("data-series-role", "guide")
+            continue
         conn.set("data-series-role", "connector")
         set_visual_prop(conn, "stroke", conn_stroke)
         set_visual_prop(conn, "stroke-width", conn_w_str)
         set_visual_prop(conn, "stroke-linecap", "round")
         set_visual_prop(conn, "stroke-linejoin", "round")
-        if local_tag(conn.tag) in ("line", "polyline", "path"):
+        ctag = local_tag(conn.tag)
+        if ctag in ("line", "polyline", "path"):
             cur_fill = (get_effective_prop(conn, "fill") or "").strip().lower()
-            if cur_fill in ("", "none", "transparent") or local_tag(conn.tag) in ("line", "polyline"):
+            if cur_fill in ("", "none", "transparent") or ctag in ("line", "polyline"):
                 set_visual_prop(conn, "fill", "none")
+            for key in ("marker-start", "marker-end"):
+                kind = marker_kind(conn, key, arrows, arrow_orients)
+                if kind == "none" and conn.get(key):
+                    set_visual_prop(conn, key, "none")
+                elif kind == "arrow-auto":
+                    set_visual_prop(conn, key, f"url(#{unified_marker_auto_id})")
+                elif kind == "arrow":
+                    set_visual_prop(conn, key, f"url(#{unified_marker_id})")
+                elif add_missing_arrowheads and key == "marker-end" and not kind:
+                    if is_eligible_for_added_arrowhead(conn, parent_map, node_boxes, ah_centers, texts=texts):
+                        set_visual_prop(conn, key, f"url(#{unified_marker_id})")
+                    elif not any(get_effective_prop(conn, prop) for prop in ("marker-start", "marker-mid")):
+                        warnings.append(f"{svg_path.name}: skipped uncertain edge {conn.get('id') or 'without ID'}; inspect direction.")
     for ah in arrow_heads:
         set_visual_prop(ah, "fill", arrow_fill)
         set_visual_prop(ah, "stroke", "none")
@@ -1453,7 +1584,7 @@ def unify_single_svg(
             is_primary_line = (tinfo is ninfo["texts"][0])
             target_size = label_size if is_primary_line else caption_size
             target_weight = label_weight if is_primary_line else "400"
-            target_fill = st_rule["text_color"]
+            target_fill = st_rule["text_color"] if is_primary_line else choose_readable_text(st_rule["fill"], muted_text)
             role = "label" if is_primary_line else "caption"
             telem.set("data-series-node", ninfo["elem"].get("data-series-node") or "")
         else:
@@ -1492,36 +1623,53 @@ def unify_single_svg(
     placed_counts: Dict[str, int] = {}
     placements_log: List[Dict[str, Any]] = []
     removed_placeholders: List[str] = []
-    warnings: List[str] = []
+    removed_uses: List[str] = []
     assets_registry = asset_map.get("assets", {})
+
+    reserved = {el.get("id") for el in root.iter() if el.get("id")}
+    for info in assets_registry.values():
+        info.get("figure_symbols", {}).pop(out_path.name, None)
 
     def ensure_asset_in_defs(asset_id: str) -> Optional[Tuple[str, Tuple[float, float, float, float]]]:
         ainfo = assets_registry.get(asset_id)
         if not ainfo:
             return None
-        sym_id = ainfo["symbol_id"]
+        sym_id = ainfo.get("figure_symbols", {}).get(out_path.name, ainfo["symbol_id"])
         if asset_id in embedded_defs:
             return sym_id, embedded_defs[asset_id]
         src = Path(ainfo["source_path"])
         if not src.is_file():
             warnings.append(f"Asset file missing for {asset_id}: {src}")
             return None
-        aroot = ET.parse(src).getroot()
+        raw_bytes = src.read_bytes()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        aroot = ET.fromstring(raw_bytes)
+        suffixes = [""] + ["-" + n.get("id") for n in aroot.iter() if n.get("id")]
+        while any(sym_id + suffix in reserved for suffix in suffixes):
+            sym_id += "-icon"
+        if sym_id != ainfo["symbol_id"]:
+            ainfo.setdefault("figure_symbols", {})[out_path.name] = sym_id
+        reserved.update(sym_id + suffix for suffix in suffixes)
         wrapper, avb = harmonize_asset_subtree(aroot, style_cfg, sym_id)
         wrapper.set("id", sym_id)
         wrapper.set("data-asset-id", asset_id)
-        wrapper.set("data-source-sha256", ainfo.get("sha256") or "")
+        wrapper.set("data-source-sha256", actual_sha)
         wrapper.set("data-asset-file", ainfo.get("filename", src.name))
         wrapper.set("data-viewbox", " ".join(fmt_num(v) for v in avb))
-        for existing in list(defs):
-            if existing.get("id") == sym_id:
-                defs.remove(existing)
+        if ainfo.get("sha256") and ainfo["sha256"] != actual_sha:
+            warnings.append(
+                f"Asset '{asset_id}' source SHA-256 changed before embed: {ainfo['sha256'][:12]} -> {actual_sha[:12]}"
+            )
+            ainfo.setdefault("previous_sha256", ainfo["sha256"])
+            ainfo["sha256_changed"] = True
+        ainfo["sha256"] = actual_sha
         defs.append(wrapper)
         embedded_defs[asset_id] = avb
         return sym_id, avb
 
     for existing_layer in list(root):
-        if existing_layer.get("data-layer") == "unified-assets":
+        if (existing_layer.get("data-layer") == "unified-assets" and len(existing_layer)
+                and all(ch.get("class") == "unified-asset-instance" for ch in existing_layer)):
             root.remove(existing_layer)
 
     asset_layer: Optional[ET.Element] = None
@@ -1585,6 +1733,7 @@ def unify_single_svg(
                         or role_l == "icon"
                     ):
                         removed_placeholders.append(ch.get("id") or local_tag(ch.tag))
+                        removed_uses.extend(u.get("id") or "use" for u in ch.iter() if local_tag(u.tag) == "use")
                         ninfo["parent"].remove(ch)
 
             placement = (
@@ -1602,7 +1751,10 @@ def unify_single_svg(
             gap = 4.0
 
             if asset_layer is None:
-                asset_layer = ET.SubElement(root, qtag("g"), {"id": "unified-assets-layer", "data-layer": "unified-assets"})
+                layer_id = "unified-assets-layer"
+                while layer_id in reserved:
+                    layer_id += "-layer"
+                asset_layer = ET.SubElement(root, qtag("g"), {"id": layer_id, "data-layer": "unified-assets"})
 
             scale = sz / max(avw, avh, 1.0)
             draw_w = avw * scale
@@ -1631,7 +1783,7 @@ def unify_single_svg(
                     {
                         "href": f"#{sym_id}",
                         f"{{{XLINK_NS}}}href": f"#{sym_id}",
-                        "transform": f"translate({fmt_num(tx_use)},{fmt_num(ty_use)}) scale({fmt_num(scale)})",
+                        "transform": f"translate({fmt_num(tx_use)},{fmt_num(ty_use)}) scale({scale:.9g})",
                     },
                 )
                 placed_counts[asset_id] = placed_counts.get(asset_id, 0) + 1
@@ -1674,6 +1826,7 @@ def unify_single_svg(
         "connector_count": len(connectors),
         "text_count": len(texts),
         "removed_placeholders": removed_placeholders,
+        "removed_uses": removed_uses,
         "term_changes": term_changes,
         "placed_assets": placed_counts,
         "placements": placements_log,
@@ -1698,6 +1851,17 @@ def main() -> int:
     parser.add_argument("--replace-existing-icons", action="store_true", help="Remove existing placeholder icons inside matched stage groups")
     parser.add_argument("--filename-prefix", default="", help="Optional prefix for output SVG filenames")
     parser.add_argument("--filename-suffix", default="", help="Optional suffix before .svg for output SVG filenames")
+    parser.add_argument(
+        "--add-missing-arrowheads",
+        action="store_true",
+        help="Explicitly authorize adding marker-end arrowheads to unmarked node-to-node flowchart connectors (excludes scale bars, axes, and ticks)",
+    )
+    parser.add_argument(
+        "--arrow-figures",
+        nargs="*",
+        default=[],
+        help="Optional filenames/stems restricting --add-missing-arrowheads to specific figures in --series",
+    )
     args = parser.parse_args()
 
     series_paths = [Path(p) for p in args.series]
@@ -1745,21 +1909,52 @@ def main() -> int:
     if args.assets_map and Path(args.assets_map).is_file():
         raw_assets_map = json.loads(Path(args.assets_map).read_text(encoding="utf-8-sig"))
 
-    asset_map = parse_assets_map(raw_assets_map, search_dirs, args.case_id)
+    try:
+        asset_map = parse_assets_map(raw_assets_map, search_dirs, args.case_id)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     for t_key, a_ref in terms_rules.get("term_assets", {}).items():
         if not any(primary_stage_key(m["stage"]) == t_key for m in asset_map["stage_mappings"]):
             extra = parse_assets_map({t_key: a_ref}, search_dirs, args.case_id)
-            asset_map["assets"].update(extra["assets"])
+            for aid, info in extra["assets"].items():
+                if aid in asset_map["assets"] and info["source_path"] != asset_map["assets"][aid]["source_path"]:
+                    raise ValueError(f"Conflicting term asset ID '{aid}'")
+                asset_map["assets"].setdefault(aid, info)
             asset_map["stage_mappings"].extend(extra["stage_mappings"])
 
     figure_reports: List[Dict[str, Any]] = []
-    all_warnings: List[str] = []
+    all_warnings: List[str] = list(asset_map.pop("_drift_warnings", []))
     total_term_changes = 0
 
+    # Descriptive metadata only: record whether any visible non-guide connector carries a forward arrowhead.
+    # This flag NEVER automatically injects arrowheads into unmarked figures unless --add-missing-arrowheads is passed.
+    if not style_cfg["connectors"].get("has_arrowheads"):
+        for sp in series_paths:
+            root = ET.parse(sp).getroot()
+            resolve_css_styles(root)
+            arrows = arrow_marker_ids(root)
+            if not arrows:
+                continue
+            pm = build_parent_map(root)
+            _, _, width, height = parse_viewbox(root)
+            lines = classify_svg_elements(root, width, height, pm)["connectors"]
+            if any(
+                not is_non_connector_line(c, pm)
+                and is_stroke_visible(c, pm)
+                and marker_kind(c, "marker-end", arrows) == "arrow"
+                for c in lines
+            ):
+                style_cfg["connectors"]["has_arrowheads"] = True
+                break
+
+    allow_arrow_set = {x.lower() for x in args.arrow_figures}
     for sp in series_paths:
         out_name = f"{args.filename_prefix}{sp.stem}{args.filename_suffix}.svg"
         out_svg = out_dir / out_name
+        allow_arrows_here = bool(args.add_missing_arrowheads) and (
+            not allow_arrow_set or sp.name.lower() in allow_arrow_set or sp.stem.lower() in allow_arrow_set
+        )
         frep = unify_single_svg(
             svg_path=sp,
             out_path=out_svg,
@@ -1768,6 +1963,7 @@ def main() -> int:
             terms_rules=terms_rules,
             icon_placement_override=args.icon_placement,
             replace_existing_icons=args.replace_existing_icons,
+            add_missing_arrowheads=allow_arrows_here,
         )
         figure_reports.append(frep)
         all_warnings.extend(frep["warnings"])
@@ -1777,7 +1973,7 @@ def main() -> int:
     export_asset_map = copy.deepcopy(asset_map)
     for ainfo in export_asset_map.get("assets", {}).values():
         if ainfo.get("filename"):
-            ainfo["source_path"] = ainfo["filename"]
+            ainfo["source_path"] = ainfo.pop("_portable", ainfo["filename"])
 
     style_out_path = Path(args.style_out) if args.style_out else (out_dir / "style_config.json")
     style_out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1794,6 +1990,7 @@ def main() -> int:
         "figures": figure_reports,
         "style_config_out": str(style_out_path),
         "asset_map_out": str(asset_map_out_path),
+        "asset_map_input": str(Path(args.assets_map).resolve()) if args.assets_map else None,
         "total_term_changes": total_term_changes,
         "warnings": all_warnings,
     }

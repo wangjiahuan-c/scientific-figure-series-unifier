@@ -76,7 +76,8 @@
         "stroke": { "type": "string" },
         "stroke_width": { "type": "number" },
         "marker_id": { "type": "string" },
-        "arrow_fill": { "type": "string" }
+        "arrow_fill": { "type": "string" },
+        "has_arrowheads": { "type": "boolean" }
       }
     },
     "icons": {

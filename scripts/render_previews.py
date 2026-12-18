@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import tempfile
+import warnings
 import json
 import math
 import shutil
@@ -33,7 +35,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from svg_utils import (
     Matrix,
+    build_parent_map,
+    inherited_prop,
     apply_matrix,
+    arrow_marker_orients,
+    marker_kind,
     compose_matrix,
     element_text,
     get_effective_prop,
@@ -48,62 +54,6 @@ from svg_utils import (
 )
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
-
-
-def read_png_text_chunks(png_path: Path) -> Dict[str, str]:
-    """Read standard PNG ancillary tEXt chunks (key\\x00value) using stdlib only."""
-    meta: Dict[str, str] = {}
-    if not png_path.is_file():
-        return meta
-    data = png_path.read_bytes()
-    if len(data) < 33 or data[:8] != PNG_SIG:
-        return meta
-    pos = 8
-    while pos + 12 <= len(data):
-        length = struct.unpack_from(">I", data, pos)[0]
-        if pos + 12 + length > len(data):
-            break
-        ctype = data[pos + 4 : pos + 8]
-        payload = data[pos + 8 : pos + 8 + length]
-        if ctype == b"tEXt" and b"\x00" in payload:
-            k_b, v_b = payload.split(b"\x00", 1)
-            meta[k_b.decode("latin-1", errors="ignore")] = v_b.decode("latin-1", errors="ignore")
-        elif ctype == b"IEND":
-            break
-        pos += 12 + length
-    return meta
-
-
-def inject_png_text_chunks(png_path: Path, chunks: Dict[str, str]) -> None:
-    """Insert valid CRC32'd PNG tEXt chunks right before IEND for SVG-to-PNG provenance."""
-    if not png_path.is_file() or not chunks:
-        return
-    data = png_path.read_bytes()
-    if len(data) < 33 or data[:8] != PNG_SIG:
-        return
-    pos = 8
-    out = bytearray(data[:8])
-    inserted = False
-    while pos + 12 <= len(data):
-        length = struct.unpack_from(">I", data, pos)[0]
-        end = pos + 12 + length
-        if end > len(data):
-            return
-        ctype = data[pos + 4 : pos + 8]
-        if ctype == b"IEND" and not inserted:
-            for k, v in chunks.items():
-                body = b"tEXt" + k.encode("latin-1", errors="ignore") + b"\x00" + v.encode("latin-1", errors="ignore")
-                crc = zlib.crc32(body) & 0xFFFFFFFF
-                out.extend(struct.pack(">I", len(body) - 4))
-                out.extend(body)
-                out.extend(struct.pack(">I", crc))
-            inserted = True
-        out.extend(data[pos:end])
-        pos = end
-        if ctype == b"IEND":
-            break
-    if inserted:
-        png_path.write_bytes(bytes(out))
 
 
 def inspect_png_header(png_path: Path) -> Dict[str, Any]:
@@ -193,10 +143,26 @@ def _has_cjk(text: str) -> bool:
     return any(0x2E80 <= ord(c) <= 0x9FFF or 0xAC00 <= ord(c) <= 0xD7AF for c in text)
 
 
-def _load_pil_font(size_px: int, need_cjk: bool = False):
+def _is_bold_weight(weight: Optional[str]) -> bool:
+    w = str(weight or "").strip().lower()
+    if w in ("bold", "bolder", "semibold", "demibold", "extrabold", "black"):
+        return True
+    try:
+        return float(w) >= 600.0
+    except Exception:
+        return False
+
+
+def _load_pil_font(size_px: int, need_cjk: bool = False, bold: bool = False):
     from PIL import ImageFont  # type: ignore
 
-    cjk_cands = [
+    cjk_bold = [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "C:/Windows/Fonts/msyhbd.ttc",
+    ]
+    cjk_reg = [
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
@@ -207,19 +173,32 @@ def _load_pil_font(size_px: int, need_cjk: bool = False):
         "C:/Windows/Fonts/simsun.ttc",
         "/System/Library/Fonts/PingFang.ttc",
     ]
-    latin_cands = [
+    latin_bold = [
+        "DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+    ]
+    latin_reg = [
         "DejaVuSans.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "C:/Windows/Fonts/arial.ttf",
         "C:/Windows/Fonts/segoeui.ttf",
     ]
+    cjk_cands = (cjk_bold + cjk_reg) if bold else cjk_reg
+    latin_cands = (latin_bold + latin_reg) if bold else latin_reg
     candidates = (cjk_cands + latin_cands) if need_cjk else (latin_cands + cjk_cands)
     for cand in candidates:
         try:
-            return ImageFont.truetype(cand, max(8, size_px))
+            font = ImageFont.truetype(cand, max(8, size_px))
         except Exception:
             continue
+        if need_cjk and cand not in cjk_cands:
+            warnings.warn("No CJK font found; check preview glyphs manually.")
+        return font
+    warnings.warn("No suitable font found; check preview glyphs manually.")
     return ImageFont.load_default()
 
 
@@ -239,6 +218,7 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
     bg_rgba = parse_color_rgba(bg or parse_inline_style(root.get("style")).get("background-color") or "#FFFFFF") or (255, 255, 255, 255)
     img = Image.new("RGBA", (img_w, img_h), bg_rgba)
 
+    parents = build_parent_map(root)
     defs_by_id: Dict[str, ET.Element] = {}
     for el in root.iter():
         eid = el.get("id")
@@ -253,6 +233,38 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
         sx = math.hypot(mat[0], mat[1])
         sy = math.hypot(mat[2], mat[3])
         return max(0.05, min(sx, sy))
+
+    arrow_orients = arrow_marker_orients(root)
+    arrows = set(arrow_orients)
+
+    def draw_markers(el, pts, draw, stroke):
+        if len(pts) < 2:
+            return
+        for key in ("marker-start", "marker-end"):
+            kind = marker_kind(el, key, arrows, arrow_orients)
+            if kind in ("", "none"):
+                continue
+            if kind not in ("arrow", "arrow-auto"):
+                warnings.warn(f"Unsupported {key} {kind}; inspect the editable SVG.")
+                continue
+            if key == "marker-start":
+                tip = pts[0]
+                other = next((p for p in pts[1:] if p != tip), None)
+                if other is None:
+                    continue
+                if kind == "arrow-auto":
+                    angle = math.atan2(other[1] - tip[1], other[0] - tip[0])
+                else:
+                    angle = math.atan2(tip[1] - other[1], tip[0] - other[0])
+            else:
+                tip = pts[-1]
+                other = next((p for p in reversed(pts[:-1]) if p != tip), None)
+                if other is None:
+                    continue
+                angle = math.atan2(tip[1] - other[1], tip[0] - other[0])
+            wings = [(tip[0] - 8 * scale * math.cos(a), tip[1] - 8 * scale * math.sin(a))
+                     for a in (angle - 0.42, angle + 0.42)]
+            draw.polygon([tip, *wings], fill=stroke)
 
     def draw_elem(el: ET.Element, parent_mat: Matrix, parent_opacity: float = 1.0) -> None:
         tag = local_tag(el.tag)
@@ -275,16 +287,22 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
                 ux = parse_number(el.get("x")) or 0.0
                 uy = parse_number(el.get("y")) or 0.0
                 use_mat = compose_matrix(cur_mat, (1.0, 0.0, 0.0, 1.0, ux, uy))
-                for ch in target:
-                    draw_elem(ch, use_mat, eff_op)
+                # A use instance inherits paint from its use element, not from defs.
+                original_parent = parents.get(target)
+                parents[target] = el
+                draw_elem(target, use_mat, eff_op)
+                parents[target] = original_parent
             return
 
-        fill_op = parse_number(get_effective_prop(el, "fill-opacity"))
-        stroke_op = parse_number(get_effective_prop(el, "stroke-opacity"))
-        fill = parse_color_rgba(get_effective_prop(el, "fill"), eff_op * (1.0 if fill_op is None else fill_op))
-        stroke = parse_color_rgba(get_effective_prop(el, "stroke"), eff_op * (1.0 if stroke_op is None else stroke_op))
+        fill_op = parse_number(inherited_prop(el, parents, "fill-opacity"))
+        stroke_op = parse_number(inherited_prop(el, parents, "stroke-opacity"))
+        fill = parse_color_rgba(inherited_prop(el, parents, "fill"), eff_op * (1.0 if fill_op is None else fill_op))
+        stroke = parse_color_rgba(inherited_prop(el, parents, "stroke"), eff_op * (1.0 if stroke_op is None else stroke_op))
         ms = mat_scale(cur_mat)
-        sw = max(1, int(round((parse_number(get_effective_prop(el, "stroke-width")) or 1.5) * ms * scale)))
+        width = parse_number(inherited_prop(el, parents, "stroke-width"))
+        if width is not None and width <= 0:
+            stroke = None
+        sw = max(1, int(round((width or 1.5) * ms * scale)))
 
         # Use an alpha overlay when semi-transparent fill is requested
         need_overlay = (fill is not None and fill[3] < 250) or (stroke is not None and stroke[3] < 250)
@@ -329,12 +347,7 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
             p1 = xform(cur_mat, x2, y2)
             if stroke:
                 draw.line([p0, p1], fill=stroke, width=sw)
-                if el.get("marker-end"):
-                    ang = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
-                    alen = 8.0 * scale
-                    a1 = (p1[0] - alen * math.cos(ang - 0.42), p1[1] - alen * math.sin(ang - 0.42))
-                    a2 = (p1[0] - alen * math.cos(ang + 0.42), p1[1] - alen * math.sin(ang + 0.42))
-                    draw.polygon([p1, a1, a2], fill=stroke)
+                draw_markers(el, [p0, p1], draw, stroke)
         elif tag in ("polyline", "polygon"):
             nums = [float(v) for v in (el.get("points") or "").replace(",", " ").split() if v]
             pts = [xform(cur_mat, nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2)]
@@ -345,6 +358,7 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
                         draw.line(pts + [pts[0]], fill=stroke, width=sw)
                 elif stroke:
                     draw.line(pts, fill=stroke, width=sw)
+                    draw_markers(el, pts, draw, stroke)
         elif tag == "path":
             geom = parse_path_geometry(el.get("d") or "")
             for raw_pts, closed in geom["subpaths"]:
@@ -357,13 +371,8 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
                     draw.line(pts, fill=stroke, width=sw)
                     if closed:
                         draw.line([pts[-1], pts[0]], fill=stroke, width=sw)
-                    if el.get("marker-end") and not closed:
-                        p0, p1 = pts[-2], pts[-1]
-                        ang = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
-                        alen = 8.0 * scale
-                        a1 = (p1[0] - alen * math.cos(ang - 0.42), p1[1] - alen * math.sin(ang - 0.42))
-                        a2 = (p1[0] - alen * math.cos(ang + 0.42), p1[1] - alen * math.sin(ang + 0.42))
-                        draw.polygon([p1, a1, a2], fill=stroke)
+                    else:
+                        draw_markers(el, pts, draw, stroke)
         elif tag == "text":
             fs = (parse_number(get_effective_prop(el, "font-size")) or 12.0) * ms * scale
             anchor = (get_effective_prop(el, "text-anchor") or "start").lower()
@@ -401,8 +410,9 @@ def render_with_pillow_fallback(svg_path: Path, png_path: Path, scale: float, bg
                 if txt:
                     lines.append((txt, base_x, base_y))
 
+            is_bold = _is_bold_weight(get_effective_prop(el, "font-weight"))
             for txt, lx, ly in lines:
-                font = _load_pil_font(int(round(fs)), need_cjk=_has_cjk(txt))
+                font = _load_pil_font(int(round(fs)), need_cjk=_has_cjk(txt), bold=is_bold)
                 px, py = xform(cur_mat, lx, ly)
                 bbox = draw.textbbox((0, 0), txt, font=font)
                 tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -449,7 +459,7 @@ def build_contact_sheet(png_paths: List[Path], sheet_path: Path) -> Optional[Dic
 
     sheet = Image.new("RGB", (sheet_w, sheet_h), (241, 245, 249))
     draw = ImageDraw.Draw(sheet)
-    font = _load_pil_font(16, need_cjk=True)
+    font = _load_pil_font(16, need_cjk=any(_has_cjk(p.name) for p in valid_paths))
 
     for idx, p in enumerate(valid_paths):
         r, c = divmod(idx, cols)
@@ -551,35 +561,34 @@ def main() -> int:
     rendered_pngs: List[Path] = []
     for svg_path in unique_svgs:
         png_path = out_dir / f"{svg_path.stem}.png"
-        used_backend = backend
-        rendered = False
-        err_msg = None
-        try:
-            if backend == "cairosvg":
-                rendered = render_with_cairosvg(svg_path, png_path, args.scale, bg)
-            elif backend == "pillow-fallback":
-                rendered = render_with_pillow_fallback(svg_path, png_path, args.scale, bg)
-            else:
-                rendered = render_with_cli(backend, svg_path, png_path, args.scale, bg)
-        except Exception as exc:
-            err_msg = str(exc)
+        with tempfile.TemporaryDirectory(dir=out_dir) as scratch, warnings.catch_warnings(record=True) as notices:
+            fresh = Path(scratch) / png_path.name
+            used_backend = backend
             rendered = False
-
-        if not rendered and backend != "pillow-fallback":
+            err_msg = None
             try:
-                if render_with_pillow_fallback(svg_path, png_path, args.scale, bg):
-                    rendered = True
-                    used_backend = "pillow-fallback"
+                if backend == "cairosvg":
+                    rendered = render_with_cairosvg(svg_path, fresh, args.scale, bg)
+                elif backend == "pillow-fallback":
+                    rendered = render_with_pillow_fallback(svg_path, fresh, args.scale, bg)
+                else:
+                    rendered = render_with_cli(backend, svg_path, fresh, args.scale, bg)
             except Exception as exc:
-                err_msg = f"{err_msg}; pillow-fallback: {exc}"
+                err_msg = str(exc)
+                rendered = False
 
-        if rendered and png_path.is_file():
-            svg_sha = hashlib.sha256(svg_path.read_bytes()).hexdigest()
-            inject_png_text_chunks(png_path, {"svg_sha256": svg_sha, "svg_file": svg_path.name, "render_backend": used_backend})
+            if not rendered and backend != "pillow-fallback":
+                try:
+                    if render_with_pillow_fallback(svg_path, fresh, args.scale, bg):
+                        rendered = True
+                        used_backend = "pillow-fallback"
+                except Exception as exc:
+                    err_msg = f"{err_msg}; pillow-fallback: {exc}"
 
-        check = inspect_png_header(png_path) if rendered else {"valid": False, "error": err_msg or "render failed"}
+            check = inspect_png_header(fresh) if rendered else {"valid": False, "error": err_msg or "render failed"}
+            if check.get("valid"):
+                fresh.replace(png_path)
         if check.get("valid"):
-            check["svg_sha256"] = hashlib.sha256(svg_path.read_bytes()).hexdigest()
             rendered_pngs.append(png_path)
         else:
             ok_all = False
@@ -588,13 +597,19 @@ def main() -> int:
                 "svg": str(svg_path),
                 "png": str(png_path),
                 "backend": used_backend,
+                "warnings": [str(n.message) for n in notices],
+                "svg_sha256": hashlib.sha256(svg_path.read_bytes()).hexdigest(),
+                "png_sha256": hashlib.sha256(png_path.read_bytes()).hexdigest() if check.get("valid") else None,
                 "png_check": check,
             }
         )
 
     sheet_info = None
-    if args.contact_sheet and rendered_pngs:
+    if args.contact_sheet:
         sheet_info = build_contact_sheet(rendered_pngs, Path(args.contact_sheet))
+        if not sheet_info or not sheet_info["png_check"]["valid"]:
+            sheet_info = {"error": "Requested contact sheet unavailable; check Pillow and rendered PNGs."}
+            ok_all = False
 
     report = {
         "status": "completed" if ok_all else "partial_failure",

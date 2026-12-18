@@ -32,5 +32,7 @@ SVGs frequently combine `<style>` blocks, CSS3 named colors (`steelblue`, `darks
 
 ## 5. Incremental Reuse for Added or Replaced Figures
 - Pass `--reuse-config <confirmed_style_config.json>` and `--assets-map <confirmed_asset_map.json>` to `scripts/unify_series.py`.
-- Previously locked `stage_styles` remain immutable; recurring stages inherit exact fill/stroke/text/icon rules while newly introduced stages receive the next least-used palette color.
+- Previously locked `stage_styles` remain immutable; recurring stages inherit exact fill/stroke/text/icon rules while new stages use unused palette colors, then neutral and reserve colors, then the least-used palette color. Explicit solid node fills stay uniform.
+- Missing arrowheads are **never** silently propagated from `style_config.json` (`has_arrowheads` is descriptive only); pass `--add-missing-arrowheads` (and `--allow-added-arrowheads` when verifying) only when explicitly authorized. Scale bars, axes, ticks, and non-node-to-node guides never receive arrowheads.
+- On reuse, `unify_series.py` always recomputes each resolved asset file's SHA-256 and records the actual digest in `data-source-sha256` and `asset_map.json`, emitting a warning (and flagging drift in `verify_series.py`) if a same-named asset file changed.
 - Re-render a comparison contact sheet and run `scripts/verify_series.py` across ALL figures in the updated series together.

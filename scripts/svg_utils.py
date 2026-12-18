@@ -300,6 +300,9 @@ def parse_color_rgba(val: Optional[str], opacity: float = 1.0) -> Optional[Tuple
     if v in ("none", "transparent") or v.startswith("url("):
         return None
     alpha = max(0, min(255, int(round(255 * opacity))))
+    if HEX_RE.fullmatch(v) and len(v) in (5, 9):
+        channel = v[-1] * 2 if len(v) == 5 else v[-2:]
+        alpha = round(alpha * int(channel, 16) / 255)
     rgba_m = re.match(
         r"rgba\(\s*([-+]?[\d.]+%?)\s*,\s*([-+]?[\d.]+%?)\s*,\s*([-+]?[\d.]+%?)\s*,\s*([-+]?[\d.]+)\s*\)",
         v,
@@ -634,14 +637,14 @@ def get_shape_bbox(elem: ET.Element) -> Optional[Tuple[float, float, float, floa
         if w > 0 and h > 0:
             return (x, y, w, h)
     elif tag == "circle":
-        cx = parse_number(elem.get("cx"))
-        cy = parse_number(elem.get("cy"))
+        cx = parse_number(elem.get("cx", "0"))
+        cy = parse_number(elem.get("cy", "0"))
         r = parse_number(elem.get("r"))
         if cx is not None and cy is not None and r is not None and r > 0:
             return (cx - r, cy - r, 2 * r, 2 * r)
     elif tag == "ellipse":
-        cx = parse_number(elem.get("cx"))
-        cy = parse_number(elem.get("cy"))
+        cx = parse_number(elem.get("cx", "0"))
+        cy = parse_number(elem.get("cy", "0"))
         rx = parse_number(elem.get("rx"))
         ry = parse_number(elem.get("ry"))
         if None not in (cx, cy, rx, ry) and rx > 0 and ry > 0:
@@ -771,9 +774,6 @@ def resolve_css_styles(root: ET.Element) -> None:
                 order += 1
                 parsed_rules.append(((spec[0], spec[1], spec[2], order), parts, props))
 
-    if not parsed_rules:
-        return
-
     parsed_rules.sort(key=lambda r: r[0])
 
     for elem in root.iter():
@@ -784,10 +784,303 @@ def resolve_css_styles(root: ET.Element) -> None:
         for _, parts, props in parsed_rules:
             if _match_selector_chain(elem, parts, parent_map):
                 computed.update(props)
+        parent = parent_map.get(elem)
+        if parent is not None:
+            for key in ("marker-start", "marker-end"):
+                if key not in computed and key not in elem.attrib:
+                    inherited = get_effective_prop(parent, key)
+                    if inherited:
+                        computed[key] = inherited
         if computed:
             existing_inline = parse_inline_style(elem.get("style"))
             computed.update(existing_inline)
             elem.set("style", serialize_inline_style(computed))
+
+
+def is_visible(el: ET.Element, parent_map: Dict[ET.Element, ET.Element]) -> bool:
+    cur: Optional[ET.Element] = el
+    while cur is not None:
+        if get_effective_prop(cur, "display") == "none" or get_effective_prop(cur, "visibility") in ("hidden", "collapse"):
+            return False
+        op = parse_number(get_effective_prop(cur, "opacity"))
+        if op is not None and op <= 0.0:
+            return False
+        cur = parent_map.get(cur)
+    return True
+
+
+NON_DRAW_TAGS = {"title", "desc", "metadata", "defs"}
+NON_CONNECTOR_WORDS = {
+    "scalebar", "axis", "axes", "xaxis", "yaxis", "tick", "ticks",
+    "grid", "gridline", "gridlines", "divider", "separator", "underline",
+    "crosshair", "whisker", "errorbar", "ruler",
+}
+
+
+def is_identity_transform(transform_str: Optional[str]) -> bool:
+    if not transform_str or not transform_str.strip():
+        return True
+    mat = parse_transform_list(transform_str)
+    return all(abs(a - b) <= 1e-6 for a, b in zip(mat, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+
+
+def unwrap_marker_shape(marker: ET.Element, max_depth: int = 8) -> Optional[Tuple[ET.Element, List[ET.Element]]]:
+    """Return the sole drawable child inside a <marker>, skipping metadata and identity <g> wrappers."""
+    cur = marker
+    ancestors: List[ET.Element] = [marker]
+    for _ in range(max_depth):
+        drawable = [ch for ch in cur if local_tag(ch.tag) not in NON_DRAW_TAGS]
+        if len(drawable) != 1:
+            return None
+        ch = drawable[0]
+        if not is_visible(ch, {ch: cur}) or not is_identity_transform(ch.get("transform")):
+            return None
+        if local_tag(ch.tag) == "g":
+            ancestors.append(ch)
+            cur = ch
+            continue
+        return ch, ancestors
+    return None
+
+
+def _effective_inherited_prop(elem: ET.Element, ancestors: Sequence[ET.Element], prop: str) -> Optional[str]:
+    val = get_effective_prop(elem, prop)
+    if val is not None and val.strip().lower() != "inherit":
+        return val
+    for anc in reversed(ancestors):
+        val = get_effective_prop(anc, prop)
+        if val is not None and val.strip().lower() != "inherit":
+            return val
+    return None
+
+
+def arrow_marker_orients(root: ET.Element) -> Dict[str, str]:
+    """Map simple forward-triangle marker IDs to their orient ('auto' or 'auto-start-reverse')."""
+    orients: Dict[str, str] = {}
+    for marker in root.iter():
+        mid = marker.get("id")
+        orient = (marker.get("orient") or "").strip()
+        if local_tag(marker.tag) != "marker" or not mid or orient not in ("auto", "auto-start-reverse"):
+            continue
+        unwrapped = unwrap_marker_shape(marker)
+        if unwrapped is None:
+            continue
+        shape, ancestors = unwrapped
+        fill_val = (_effective_inherited_prop(shape, ancestors, "fill") or "").strip().lower()
+        if fill_val in ("none", "transparent"):
+            continue
+        fill_op = parse_number(_effective_inherited_prop(shape, ancestors, "fill-opacity"))
+        if fill_op is not None and fill_op <= 0.0:
+            continue
+        if local_tag(shape.tag) == "path":
+            parts = parse_path_geometry(shape.get("d", ""))["subpaths"]
+            if len(parts) != 1:
+                continue
+            points = parts[0][0]
+        elif local_tag(shape.tag) == "polygon":
+            nums = [float(x) for x in NUM_RE.findall(shape.get("points", ""))]
+            points = list(zip(nums[::2], nums[1::2]))
+        else:
+            continue
+        if len(points) >= 2 and abs(points[-1][0] - points[0][0]) <= 1e-6 and abs(points[-1][1] - points[0][1]) <= 1e-6:
+            points = points[:-1]
+        if len(points) == 3:
+            a, b, tip = sorted(points)
+            if abs(a[0] - b[0]) <= 1e-6 and a[0] < tip[0] and a[1] < tip[1] < b[1]:
+                orients[mid] = orient
+    return orients
+
+
+def arrow_marker_ids(root: ET.Element) -> Set[str]:
+    """Only normalize simple forward triangles. Preserve bars, dots and custom markers."""
+    return set(arrow_marker_orients(root))
+
+
+def marker_url_id(elem: ET.Element, key: str) -> Optional[str]:
+    value = (get_effective_prop(elem, key) or "").strip()
+    match = re.fullmatch(r"""url\(\s*['"]?#([^'")\s]+)['"]?\s*\)""", value, re.I)
+    return match.group(1) if match else None
+
+
+def marker_kind(
+    elem: ET.Element,
+    key: str,
+    arrows: Set[str],
+    orients: Optional[Dict[str, str]] = None,
+) -> str:
+    value = (get_effective_prop(elem, key) or "").strip()
+    if value.lower() == "none":
+        return "none"
+    mid = marker_url_id(elem, key)
+    if mid and mid in arrows:
+        if key == "marker-start" and orients is not None and orients.get(mid) == "auto":
+            return "arrow-auto"
+        return "arrow"
+    return value
+
+
+def inherited_prop(el: ET.Element, parents: Dict[ET.Element, ET.Element], key: str) -> Optional[str]:
+    while el is not None:
+        val = get_effective_prop(el, key)
+        if val and val.strip().lower() not in ("inherit", "unset"):
+            return val.strip()
+        el = parents.get(el)
+    return None
+
+
+def paint_visible(el, parents, key: str) -> bool:
+    val = (inherited_prop(el, parents, key) or ("black" if key == "fill" else "none")).lower()
+    opacity = parse_number(inherited_prop(el, parents, key + "-opacity"))
+    if val in ("none", "transparent") or (opacity is not None and opacity <= 0):
+        return False
+    rgba = parse_color_rgba(val)
+    return rgba is None or rgba[3] > 0
+
+
+def is_stroke_visible(el: ET.Element, parent_map: Dict[ET.Element, ET.Element]) -> bool:
+    width = parse_number(inherited_prop(el, parent_map, "stroke-width"))
+    return (is_visible(el, parent_map) and (width is None or width > 0)
+            and paint_visible(el, parent_map, "stroke"))
+
+
+def _has_non_connector_tokens(el: ET.Element, allow_bare_scale_id: bool) -> bool:
+    eid = (el.get("id") or "").strip().lower()
+    raw = " ".join([el.get("class") or "", eid, el.get("data-role") or "", el.get("data-series-role") or ""]).lower()
+    words = {w for w in re.split(r"[^a-z0-9]+", raw) if w}
+    if words & NON_CONNECTOR_WORDS:
+        return True
+    if "scale" in words and ("bar" in words or "rule" in words or (allow_bare_scale_id and eid in ("scale", "scalebar", "scale-bar", "scale_bar"))):
+        return True
+    if "error" in words and "bar" in words:
+        return True
+    return False
+
+
+def is_non_connector_line(el: ET.Element, parent_map: Dict[ET.Element, ET.Element]) -> bool:
+    """Detect scale bars, axes, ticks, gridlines, and dividers that must never get arrows."""
+    if _has_non_connector_tokens(el, allow_bare_scale_id=True):
+        return True
+    parent = parent_map.get(el)
+    if parent is not None and local_tag(parent.tag) == "g" and _has_non_connector_tokens(parent, allow_bare_scale_id=False):
+        return True
+    return False
+
+
+def connector_world_endpoints(el: ET.Element, parent_map: Dict[ET.Element, ET.Element]) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    tag = local_tag(el.tag)
+    if tag == "path":
+        paths = [pts for pts, _ in parse_path_geometry(el.get("d", ""))["subpaths"]]
+    elif tag == "polyline":
+        nums = [float(n) for n in NUM_RE.findall(el.get("points", ""))]
+        paths = [list(zip(nums[::2], nums[1::2]))]
+    else:
+        paths = [[(parse_number(el.get("x" + i)) or 0.0, parse_number(el.get("y" + i)) or 0.0) for i in "12"]]
+    mat = world_matrix(el, parent_map)
+    return [(apply_matrix(mat, *pts[0]), apply_matrix(mat, *pts[-1])) for pts in paths if len(pts) >= 2]
+
+
+def point_to_box_dist(px: float, py: float, box: Tuple[float, float, float, float]) -> float:
+    bx, by, bw, bh = box
+    dx = max(bx - px, 0.0, px - (bx + bw))
+    dy = max(by - py, 0.0, py - (by + bh))
+    return math.hypot(dx, dy)
+
+
+def connector_connects_distinct_nodes(
+    el: ET.Element,
+    parent_map: Dict[ET.Element, ET.Element],
+    node_boxes: Sequence[Tuple[float, float, float, float]],
+    tol: float = 20.0,
+) -> bool:
+    if len(node_boxes) < 2:
+        return False
+    segs = connector_world_endpoints(el, parent_map)
+    if len(segs) != 1:
+        return False
+    p0, p1 = segs[0]
+    if math.dist(p0, p1) < 4.0:
+        return False
+
+    # Require two facing sides. A nearby axis parallel to a box edge is not a flow edge.
+    def attachment(p, q):
+        hits = []
+        for i, (x, y, w, h) in enumerate(node_boxes):
+            dx = (x + w - p[0]) if q[0] > p[0] else (p[0] - x)
+            dy = (y + h - p[1]) if q[1] > p[1] else (p[1] - y)
+            if ((q[0] != p[0] and -tol <= dx <= 2 and y < p[1] < y + h)
+                    or (q[1] != p[1] and -tol <= dy <= 2 and x < p[0] < x + w)):
+                hits.append(i)
+        return hits[0] if len(hits) == 1 else None
+
+    a, b = attachment(p0, p1), attachment(p1, p0)
+    return a is not None and b is not None and a != b
+
+
+def is_eligible_for_added_arrowhead(
+    el: ET.Element,
+    parent_map: Dict[ET.Element, ET.Element],
+    node_boxes: Sequence[Tuple[float, float, float, float]],
+    standalone_arrow_centers: Sequence[Tuple[float, float]] = (),
+    tol: float = 20.0,
+    texts: Sequence[Dict[str, Any]] = (),
+) -> bool:
+    """True only for explicitly unmarked, visible, node-to-node flowchart connectors (never guides)."""
+    if is_non_connector_line(el, parent_map) or not is_stroke_visible(el, parent_map):
+        return False
+    if any((get_effective_prop(el, k) or "").strip() for k in ("marker-start", "marker-mid", "marker-end")):
+        return False
+    if not connector_connects_distinct_nodes(el, parent_map, node_boxes, tol=tol):
+        return False
+    segs = connector_world_endpoints(el, parent_map)
+    p0, p1 = segs[0]
+    if any(math.dist(pt, center) <= tol for pt in (p0, p1) for center in standalone_arrow_centers):
+        return False
+    # A floating segment needs positive flow semantics, even if both ends are near boxes.
+    if not connector_connects_distinct_nodes(el, parent_map, node_boxes, tol=0.01):
+        hints = " ".join(el.get(k, "") for k in ("id", "class", "role"))
+        if not re.search(r"(?:^|[\s_-])(?:edge|flow|connector|link)(?:\d+|$|[\s_-])", hints, re.I):
+            return False
+
+    # Associate a measurement with its nearest parallel rail in drawing coordinates.
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    for label in texts:
+        if not re.fullmatch(r"(?:[~≈<>≤≥]?\s*[\d.,]+\s*[^\d\s]+(?:\s+\S+)*|.+\s*[\[(][^()\[\]]+[\])])",
+                            label["text"].strip()):
+            continue
+        x, y = label["abs_x"], label["abs_y"]
+        # A parenthesized panel heading outside the node band is not an axis label.
+        if label["text"].strip().endswith((")", "]")) and not any(
+            (top <= y <= top+h if abs(dx) >= abs(dy) else left <= x <= left+w)
+            for left, top, w, h in node_boxes
+        ):
+            continue
+
+        def distance(a, b):
+            ux, uy = b[0] - a[0], b[1] - a[1]
+            length = math.hypot(ux, uy)
+            if not length or not 0 <= (x-a[0])*ux + (y-a[1])*uy <= ux*ux + uy*uy:
+                return math.inf
+            return abs((x-a[0])*uy - (y-a[1])*ux) / length
+
+        def _in_non_rendered_def(node: ET.Element) -> bool:
+            cur = parent_map.get(node)
+            while cur is not None:
+                if local_tag(cur.tag) in ("defs", "marker", "clipPath", "mask", "symbol"):
+                    return True
+                cur = parent_map.get(cur)
+            return False
+
+        gap = distance(p0, p1)
+        if math.isfinite(gap) and not any(
+            distance(a, b) < gap for other in parent_map
+            if other is not el and local_tag(other.tag) in ("line", "path", "polyline")
+            and not _in_non_rendered_def(other)
+            and is_stroke_visible(other, parent_map)
+            for a, b in connector_world_endpoints(other, parent_map)
+            if math.isclose(dx * (b[1]-a[1]), dy * (b[0]-a[0]), abs_tol=1e-6)
+        ):
+            return False
+    return True
 
 
 # --- Smart Text Extraction & CJK-Aware Text Width Estimation ---
@@ -1178,8 +1471,8 @@ def classify_svg_elements(
         "placeholder_groups": placeholder_groups,
         "placeholder_elements": placeholder_elements,
         "decoratives": decoratives,
-        "arrow_heads": arrow_heads,
-        "connectors": connectors,
+        "arrow_heads": [e for e in arrow_heads if e not in placeholder_elements and is_visible(e, parent_map)],
+        "connectors": [e for e in connectors if e not in placeholder_elements and is_visible(e, parent_map)],
         "node_shapes": node_shapes,
         "texts": texts,
     }

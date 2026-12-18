@@ -71,7 +71,8 @@ python3 -B scripts/render_previews.py \
   --svg-dir /app/output \
   --out-dir /app/output \
   --style-config /app/output/style_config.json \
-  --contact-sheet /app/work/series_comparison_sheet.png
+  --contact-sheet /app/work/series_comparison_sheet.png \
+  --report-out /app/work/render_report.json
 
 # 5. Verify structural, stylistic, asset, terminology, PNG, and output_contract integrity
 python3 -B scripts/verify_series.py \
@@ -81,6 +82,7 @@ python3 -B scripts/verify_series.py \
   --asset-map /app/output/asset_map.json \
   --png-dir /app/output \
   --require-png \
+  --render-report /app/work/render_report.json \
   --case-json /input/case.json \
   --result-json /app/output/result.json \
   --output-dir /app/output
@@ -88,5 +90,5 @@ python3 -B scripts/verify_series.py \
 
 ## Dependencies
 
-- Core workflow (`svg_utils.py`, `inspect_case.py`, `unify_series.py`, `build_gen_spec.py`, `verify_series.py`): **Python 3.8+ standard library only**.
+- Core workflow (`svg_utils.py`, `inspect_case.py`, `unify_series.py`, `build_gen_spec.py`, `verify_series.py`): **Python 3.8+ standard library**. Contact sheets and non-blank pixel checks require Pillow.
 - PNG preview & contact sheet rendering (`render_previews.py`): automatically selects the highest-fidelity available backend (`cairosvg`, `rsvg-convert`, `resvg`, `inkscape`, ImageMagick `magick`/`convert`, or upgraded `Pillow` fallback with 148 CSS3 colors, 2D affine matrices, and CJK font detection).

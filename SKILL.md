@@ -97,6 +97,8 @@ Omit `--assets-map` or `--terms` when the case does not provide them.
 
 **For incremental add/replace figure tasks (reusing confirmed rules)**:
 
+Keep the default undirected behavior for unmarked lines in batch and reuse. Check each added arrow against the input. Leave ambiguous mixed diagrams, scales, axes and ticks untouched. Only pass `--add-missing-arrowheads` (optionally scoped with `--arrow-figures <name...>`)—and matching `--allow-added-arrowheads` with the same input figure scope in `verify_series.py`—when the task explicitly authorizes adding arrowheads to unmarked node-to-node flowchart edges. `marker-start` `orient="auto"` vs `orient="auto-start-reverse"` is preserved.
+
 ```bash
 python3 -B "$SKILL_DIR/scripts/unify_series.py" \
   --case-id "<CASE_ID>" \
@@ -129,7 +131,7 @@ python3 -B "$SKILL_DIR/scripts/render_previews.py" \
 ```
 
 **Mandatory Visual Check**:
-Open `/app/work/series_comparison_sheet.png` (and individual PNGs if needed) and verify visually:
+Check renderer warnings for missing CJK fonts or unsupported markers. Open `/app/work/series_comparison_sheet.png` (and individual PNGs if needed) and verify visually:
 - Same stages across all figures have identical fill color, stroke, font, and icon.
 - Original orientation (landscape/portrait), flow direction, arrows, and labels are intact.
 - Zero icon-text overlap, zero double icons, zero clipped labels, containers do not cover child nodes, and decorative elements did not turn black.
@@ -149,20 +151,16 @@ Follow `references/image-gen-consistency.md`:
 
 ### Phase 4: Build `/app/output/result.json`
 
-Read `references/output-contract-checklist.md` and `templates/result.template.json`:
+Keep the original asset map available for QA. Check stage bindings and legends against the input, and use a full Draft 2020-12 validator when available for complex schemas. Read `references/output-contract-checklist.md` and `templates/result.template.json`:
 1. Populate `case_id` and EVERY required field from `/input/case.json`'s `output_contract` using the exact required key names, path format (relative vs absolute), and types. Never guess unknown contract keys.
 2. Ensure every file referenced in `/app/output/result.json` exists on disk under `/app/output` and is non-empty.
 3. Record the actual renderer/model backend used and any genuine limitations truthfully.
 
 ---
 
-### Phase 5: Automated QA, Geometry/Connector Audit & Targeted Repair Loop
+### Phase 5: Automated QA & Repair Loop
 
-Run `verify_series.py` across **all** figures in the series (original + added/replaced). It checks NOT only counts, but also:
-- **Actual `<use>` `href`/`xlink:href` resolution & normalized asset geometry** (compared against authorized source SVGs ignoring authorized recoloring; never trusting `data-asset-id` alone),
-- **Directed connector graph** (`from_stage -> to_stage` start/end & arrow direction, allowing equivalent path expressions and legal slight moves while flagging missing lines, reversed arrows, and unattachable ambiguous connectors for local preview review without guessing),
-- **Frozen `stage_styles` color consistency** across existing and newly added figures, and
-- **SVG-to-PNG preview freshness** (embedded PNG `tEXt` `svg_sha256` digest + localized 32×32 tile pixel diff on legacy PNGs).
+Run `verify_series.py` across **all** figures in the series (original + added/replaced):
 
 ```bash
 python3 -B "$SKILL_DIR/scripts/verify_series.py" \
@@ -170,31 +168,21 @@ python3 -B "$SKILL_DIR/scripts/verify_series.py" \
   --output-svgs /app/output/series_a.svg /app/output/series_b.svg \
   --style-config /app/output/style_config.json \
   --asset-map /app/output/asset_map.json \
-  --asset-dir /input/inputs/series \
+  --assets-dir /input/inputs/series \
+  --unify-report /app/work/unify_report.json \
   --terms /input/inputs/series/terms.csv \
   --png-dir /app/output \
   --require-png \
+  --render-report /app/work/render_report.json \
   --case-json /input/case.json \
   --result-json /app/output/result.json \
   --output-dir /app/output \
   --report-out /app/work/verify_report.json
 ```
 
-(Omit `--asset-map`, `--terms`, or `--require-png` only when not applicable to the case; use `--png-files` if PNG filenames differ from SVG stems.)
+Check skipped edges visually. Keep the last approved asset map during reuse. A changed SHA-256 requires review even after a retry. Restore the approved files or rebuild the entire series from explicitly approved new sources. Omit inapplicable asset or term flags. Use the original asset directory and the matching unification report for each run. Use the latest render report to verify SVG/PNG hashes after every edit. Use `--png-files` for custom names. Without previews omit all PNG flags and `--render-report`.
 
-If `verify_series.py` exits non-zero (`passed: false`) and outputs structured `repair_actions`: run targeted surgical repair (which ONLY fixes wrong asset references, restores missing connectors from input SVGs, or reverses flipped arrows — aborting if node count, orientation, or scientific text would change — then re-renders fresh PNGs and contact sheet from the final SVGs):
-
-```bash
-python3 -B "$SKILL_DIR/scripts/repair_series.py" \
-  --verify-report /app/work/verify_report.json \
-  --input-svgs /input/inputs/series/series_a.svg /input/inputs/series/series_b.svg \
-  --output-svgs /app/output/series_a.svg /app/output/series_b.svg \
-  --style-config /app/output/style_config.json \
-  --png-dir /app/output \
-  --contact-sheet /app/work/contact_sheet.png
-```
-
-Re-run `verify_series.py` until `passed: true` (`exit 0`), and inspect each final PNG at actual size plus the contact sheet. For Track 2 cases requiring an actual image-generation API call, verify the real tool invocation, generated reference images, and labels directly (pure SVG checks do not verify the raster generation path).
+If `verify_series.py` exits non-zero (`passed: false`): read `errors` and `warnings` in `/app/work/verify_report.json`, fix the root cause, re-render previews if SVGs changed, and re-verify until `passed: true` (`exit 0`).
 
 ---
 
@@ -203,9 +191,8 @@ Re-run `verify_series.py` until `passed: true` (`exit 0`), and inspect each fina
 - `scripts/svg_utils.py` — Shared pure-stdlib 148 CSS3 color parser, 2D affine matrix stack, `<path>` geometry/bbox parser, CSS `<style>` cascade resolver, CJK text width estimator, and element classifier.
 - `scripts/inspect_case.py` — Phase 1 case, input SVG/asset/style/terms, `output_contract`, `resources.yaml`, and tool discovery.
 - `scripts/unify_series.py` — Track 1 deterministic SVG unification, `<defs>`/`<use>` asset injection (`per_node` & `per_figure`), cross-`<tspan>` `terms.csv` normalization/protection, and reusable config export/reuse.
-- `scripts/render_previews.py` — Multi-backend SVG-to-PNG preview renderer embedding `svg_sha256` PNG `tEXt` provenance, PNG CRC/zlib validator, and side-by-side comparison contact sheet generator.
+- `scripts/render_previews.py` — Multi-backend SVG-to-PNG preview renderer, PNG CRC/zlib validator, and side-by-side comparison contact sheet generator.
 - `scripts/build_gen_spec.py` — Track 2 style bible and asset-anchor prompt compiler for raster/image-generation workflows.
-- `scripts/verify_series.py` — Independent QA verifying actual `<use>` `href` & recolor-invariant asset geometry, directed connector graph, cross-figure & frozen `stage_styles` consistency, orientation/node/text preservation, SVG↔PNG preview freshness, structured `repair_actions`, and `output_contract`.
-- `scripts/repair_series.py` — Targeted surgical SVG repairer with zero-content-drift guard and fresh PNG/contact-sheet re-render.
+- `scripts/verify_series.py` — Independent QA verifying cross-figure consistency, orientation/node/text preservation, exact asset counts, DOM ID integrity, PNG validity, and `output_contract`.
 - `references/` — Detailed rules for SVG unification, image-gen consistency, and `output_contract` compliance.
 - `templates/` — JSON Schemas for `style_config.json`, `asset_map.json`, and baseline `result.json`.
